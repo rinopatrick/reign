@@ -2,7 +2,7 @@
 
 # Reign
 
-**Local-first personal finance tracker.** No cloud, no subscriptions, no data leaks. Your money, your machine, your rules.
+**Local-first personal finance tracker.** Your money, your machine, your rules. No hosted account or subscription required.
 
 ![Version](https://img.shields.io/badge/version-0.7.0-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
@@ -12,7 +12,9 @@
 
 ## Philosophy
 
-Reign was built for one purpose: give you complete control over your financial data. Everything runs locally on your machine using a single SQLite file. No accounts to create, no API keys to manage, no vendor lock-in.
+Reign stores your ledger in a SQLite database for each local profile. Profiles keep data separate but aren’t separate logins. Reign listens on localhost by default; don’t expose it directly to the internet.
+
+Forecasts are calculated by your Reign instance, not an external service. The web interface loads assets from CDNs, market-price lookups use Yahoo Finance, and optional alerts can contact configured providers.
 
 ---
 
@@ -47,9 +49,20 @@ Reign was built for one purpose: give you complete control over your financial d
 ### Reporting
 - **Monthly trend charts** — Income vs expense line chart
 - **Category breakdown** — Doughnut chart of spending by category
-- **3-month cash flow forecast** — Projection based on recurring transactions
+- **30-day account balance forecast** — Daily opening balance, projected change, and closing balance for a selected account
+- **3-month cash flow forecast** — Separate IDR summary based on recurring transactions
 - **PDF report generation** — One-click monthly PDF export
-- **Backup & Restore** — Full JSON backup/restore of entire database
+- **Backup & Restore** — Full JSON backup and restore for the selected profile
+
+### Use the account forecast
+
+1. Add an account under **Accounts** if you don’t have one yet.
+2. Under **Recurring**, add monthly income or expenses for that account in its currency.
+3. Open **Forecast** and choose the account above the table.
+
+The opening balance adds the account’s initial balance to its same-currency, non-deleted transactions dated through today, including transfers. The table starts tomorrow. Monthly items set for days 29–31 appear on the last day in shorter months.
+
+The forecast doesn’t create transactions or include future-dated ledger entries, currency conversion, or unscheduled spending. It needs a running Reign instance and doesn’t show cached balances offline. The separate three-month summary is below the account forecast.
 
 ---
 
@@ -148,12 +161,13 @@ reign
 
 ## Data Storage
 
-Your data lives in a single SQLite file in the project directory:
+For a source install, the default profile uses `reign.db` in the project directory. Other local profiles have their own database:
 
 ```
 reign/
-├── reign.db          <-- Your data
-├── backups/          <-- Auto-backups land here
+├── reign.db                      # Default profile
+├── profiles/<profile>/reign.db   # Each additional profile
+├── backups/                      # Default-profile scheduled backups
 ├── src/
 └── ...
 ```
@@ -166,7 +180,7 @@ reign/
   uv run python migrate.py
   ```
 
-The database file is 100% portable. Copy it between devices, back it up to your cloud of choice, or version it with Git.
+Database and JSON backup files contain sensitive financial data and aren’t encrypted by Reign. Encrypt copies before moving them off-device, keep them in private storage you control, and don’t commit them to Git.
 
 ---
 
@@ -227,7 +241,7 @@ reign/
 
 - [x] **Bank statement import (OFX/QFX)** ✓
 - [x] **Reconciliation with bank statements** ✓
-- [x] **Multi-user support (local profiles)** ✓
+- [x] **Separate local profiles** ✓
 - [x] **Scheduled backups** ✓
 - [x] **Mobile PWA support** ✓
 - [ ] Investment/Stock tracking
