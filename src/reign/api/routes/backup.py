@@ -13,7 +13,8 @@ from pathlib import Path
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from reign.adapters.database import (
@@ -415,6 +416,19 @@ async def export_backup(request: Request):
     )
 
 
+async def _guard_legacy_restore(session: AsyncSession) -> None:
+    """Reserve the restore transaction before checking for holdings that would be stranded."""
+    await session.execute(text("BEGIN IMMEDIATE"))
+    if await session.scalar(select(Holding.id).limit(1)) is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Restore is unavailable for profiles with investment holdings. "
+                "This backup format does not preserve them."
+            ),
+        )
+
+
 @router.post("/restore")
 async def import_backup(request: Request, file: UploadFile = File(...), *, dry_run: bool = False):
     name = (file.filename or "").lower()
@@ -440,9 +454,10 @@ async def import_backup(request: Request, file: UploadFile = File(...), *, dry_r
 
     profile = _req_profile(request)
     async with _session_for_request(request) as session:
-        backups_dir = _backups_dir(profile)
-        snapshot_path = await _snapshot_current(session, backups_dir)
         try:
+            await _guard_legacy_restore(session)
+            backups_dir = _backups_dir(profile)
+            snapshot_path = await _snapshot_current(session, backups_dir)
             await run_restore(session, data)
             await session.commit()
         except HTTPException:
@@ -523,11 +538,15 @@ async def import_profile(payload: ProfileTransferIn, request: Request):
         data = await _collect_backup_data(session)
     factory = get_session_factory(target)
     async with factory() as ts:
-        backups_dir = _backups_dir(target)
-        snapshot_path = await _snapshot_current(ts, backups_dir)
         try:
+            await _guard_legacy_restore(ts)
+            backups_dir = _backups_dir(target)
+            snapshot_path = await _snapshot_current(ts, backups_dir)
             await run_restore(ts, data)
             await ts.commit()
+        except HTTPException:
+            await ts.rollback()
+            raise
         except Exception as e:
             await ts.rollback()
             logger.exception("Profile import failed, rolled back: %s", e)
