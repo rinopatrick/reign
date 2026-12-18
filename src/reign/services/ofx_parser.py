@@ -25,6 +25,10 @@ def parse_ofx(content: bytes) -> tuple[str, list[dict]]:
         ofx = OfxParser.parse(BytesIO(content))
     except Exception as e:
         raise CSVParseError(f"Invalid OFX/QFX file: {e}") from e
+    if len(ofx.accounts) > 1:
+        raise CSVParseError(
+            "This OFX/QFX file contains multiple accounts. Export a separate file for each account."
+        )
     try:
         account = ofx.account
         statement = account.statement

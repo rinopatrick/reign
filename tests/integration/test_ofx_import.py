@@ -209,3 +209,23 @@ async def test_ofx_foreign_currency_preview_and_commit_do_not_convert(client, fi
         Decimal("-12.50"),
         Decimal("250.75"),
     }
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+async def test_multi_account_ofx_is_rejected_without_importing_first_account(client, dry_run):
+    begin = OFX_SAMPLE.index(b"<STMTRS>")
+    end = OFX_SAMPLE.index(b"</STMTRS>") + len(b"</STMTRS>")
+    second_statement = OFX_SAMPLE[begin:end].replace(b"<ACCTID>123", b"<ACCTID>456")
+    payload = OFX_SAMPLE[:end] + b"</STMTTRNRS><STMTTRNRS>" + second_statement + OFX_SAMPLE[end:]
+    accounts = (await client.get("/api/accounts")).json()
+    account_id = next(account["id"] for account in accounts if account["name"] == "Cash")
+
+    response = await client.post(
+        "/api/transactions/import-ofx",
+        params={"account_id": account_id, "dry_run": str(dry_run).lower()},
+        files={"file": ("combined.ofx", payload, "application/x-ofx")},
+    )
+
+    assert response.status_code == 422
+    assert "multiple accounts" in response.json()["detail"]
+    assert (await client.get("/api/transactions")).json() == []
