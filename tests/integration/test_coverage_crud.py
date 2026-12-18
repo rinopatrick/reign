@@ -151,7 +151,10 @@ async def test_accounts_categories_delete_and_404(client):
     aid = r.json()["id"]
     r = await client.delete(f"/api/accounts/{aid}")
     assert r.status_code == 200
+    assert r.json() == {"message": "Account deleted"}
     r = await client.delete("/api/accounts/999999")
     assert r.status_code == 404
+    assert r.headers["content-type"] == "application/json"
+    assert r.json() == {"detail": "Account 999999 not found"}
     r = await client.post("/api/categories", json={"name": "DELX", "type": "expense"})
     assert r.status_code in (200, 201)
