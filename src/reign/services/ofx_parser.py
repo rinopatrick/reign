@@ -27,8 +27,19 @@ def parse_ofx(content: bytes) -> tuple[str, list[dict]]:
         raise CSVParseError(f"Invalid OFX/QFX file: {e}") from e
     try:
         account = ofx.account
-        currency = (getattr(account, "currency", None) or "IDR").upper()
-        raw = account.statement.transactions
+        statement = account.statement
+        # ofxparse maps CURDEF to Statement.currency and, for bank/card files, Account.curdef.
+        currency = (
+            (
+                getattr(statement, "currency", None)
+                or getattr(account, "curdef", None)
+                or getattr(account, "currency", None)
+                or "IDR"
+            )
+            .strip()
+            .upper()
+        )
+        raw = statement.transactions
     except Exception as e:
         raise CSVParseError(f"OFX/QFX has no statement transactions: {e}") from e
 
