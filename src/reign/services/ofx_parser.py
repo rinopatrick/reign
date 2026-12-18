@@ -1,5 +1,7 @@
 """OFX/QFX bank statement parser (ofxparse wrapper → internal row shape)."""
 
+import hashlib
+import json
 import logging
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -16,7 +18,7 @@ CURRENCY_CODE_LEN = 3
 def parse_ofx(content: bytes) -> tuple[str, list[dict]]:
     """Parse OFX/QFX bytes, return (\"ofx\", transactions).
 
-    Row shape matches csv_parser output: date (ISO), description, amount, currency.
+    Rows have the CSV fields plus a nullable external_id derived from the statement's FITID.
     Raises CSVParseError (mapped to 422 downstream) on invalid payloads.
     """
     try:
@@ -30,6 +32,10 @@ def parse_ofx(content: bytes) -> tuple[str, list[dict]]:
     except Exception as e:
         raise CSVParseError(f"OFX/QFX has no statement transactions: {e}") from e
 
+    # A FITID is unique only within its source account, not across banks or cards.
+    account_id = account.account_id
+    institution_id = account.routing_number or getattr(account.institution, "fid", "")
+    source = (account.type, institution_id, account_id)
     out: list[dict] = []
     for t in raw:
         desc = (getattr(t, "payee", "") or "").strip() or (getattr(t, "memo", "") or "").strip()
@@ -50,12 +56,18 @@ def parse_ofx(content: bytes) -> tuple[str, list[dict]]:
             amount = Decimal(str(t.amount))
         except (InvalidOperation, ValueError, TypeError):
             continue
+        fitid = (getattr(t, "id", "") or "").strip()
+        external_id = None
+        if fitid and account_id:
+            identity = json.dumps((*source, fitid))
+            external_id = "ofx:" + hashlib.sha256(identity.encode("utf-8")).hexdigest()
         out.append(
             {
                 "date": day.isoformat(),
                 "description": desc,
                 "amount": amount,
                 "currency": currency if len(currency) == CURRENCY_CODE_LEN else "IDR",
+                "external_id": external_id,
             }
         )
     if not out:

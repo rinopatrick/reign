@@ -1,5 +1,7 @@
 """Tests: OFX/QFX parser + import/preview routes."""
 
+from asyncio import gather
+
 import pytest
 from httpx import ASGITransport, AsyncClient
 
@@ -74,3 +76,87 @@ async def test_ofx_rejects_non_ofx(client):
         files={"file": ("x.csv", b"a,b\n1,2", "text/csv")},
     )
     assert r.status_code == 400
+
+
+async def _upload_statement(client, content=OFX_SAMPLE, filename="stmt.ofx", **params):
+    if "account_id" not in params:
+        accounts = (await client.get("/api/accounts")).json()
+        params["account_id"] = next(
+            account["id"] for account in accounts if account["name"] == "Cash"
+        )
+    response = await client.post(
+        "/api/transactions/import-ofx",
+        params=params,
+        files={"file": (filename, content, "application/x-ofx")},
+    )
+    assert response.status_code == 200
+    return response.json()
+
+
+async def test_ofx_reimport_does_not_change_ledger(client):
+    first = await _upload_statement(client)
+    assert (first["imported"], first["skipped"]) == (2, 0)
+    before = (await client.get("/api/transactions")).json()
+
+    preview = await _upload_statement(client, dry_run="true")
+    assert preview["imported"] == 0
+    assert preview["total"] == 2
+    assert preview["preview"] == []
+    repeated = await _upload_statement(client, filename="renamed.qfx")
+    assert (repeated["imported"], repeated["skipped"]) == (0, 2)
+
+    after = (await client.get("/api/transactions")).json()
+    assert after == before
+
+
+async def test_ofx_skips_repeated_fitid_but_keeps_distinct_equal_purchases(client):
+    first_line = next(line for line in OFX_SAMPLE.splitlines() if b"<FITID>1" in line)
+    same_purchase_new_id = first_line.replace(b"<FITID>1", b"<FITID>3")
+    overlap = OFX_SAMPLE.replace(first_line, b"\n".join((first_line, same_purchase_new_id)))
+    assert (await _upload_statement(client))["imported"] == 2
+
+    # An overlapping statement has two seen IDs and one new equal-valued purchase.
+    preview = await _upload_statement(client, content=overlap, dry_run="true")
+    assert len(preview["preview"]) == 1
+    result = await _upload_statement(client, content=overlap)
+    assert (result["imported"], result["skipped"]) == (1, 2)
+    ledger = (await client.get("/api/transactions")).json()
+    assert sum(row["description"] == "STARBUCKS" for row in ledger) == 2
+
+
+async def test_ofx_identical_id_twice_in_one_upload_skips_second(client):
+    first_line = next(line for line in OFX_SAMPLE.splitlines() if b"<FITID>1" in line)
+    repeated = OFX_SAMPLE.replace(first_line, b"\n".join((first_line, first_line)))
+    result = await _upload_statement(client, content=repeated)
+    assert (result["imported"], result["skipped"]) == (2, 1)
+
+
+async def test_ofx_fitid_is_scoped_to_source_and_destination_accounts(client):
+    await _upload_statement(client)
+    other_source = OFX_SAMPLE.replace(b"<ACCTID>123", b"<ACCTID>456")
+    other_bank = OFX_SAMPLE.replace(b"<BANKID>001", b"<BANKID>002")
+    assert (await _upload_statement(client, content=other_source))["imported"] == 2
+    assert (await _upload_statement(client, content=other_bank))["imported"] == 2
+
+    response = await client.post("/api/accounts", json={"name": "Another cash account"})
+    assert response.status_code == 201
+    assert (await _upload_statement(client, account_id=response.json()["id"]))["imported"] == 2
+
+
+async def test_ofx_whitespace_fitid_has_no_dedupe_identity(client):
+    statement = OFX_SAMPLE.replace(b"<FITID>1</FITID>", b"<FITID> </FITID>")
+    assert (await _upload_statement(client, content=statement))["imported"] == 2
+    repeat = await _upload_statement(client, content=statement)
+    assert (repeat["imported"], repeat["skipped"]) == (1, 1)
+    ledger = (await client.get("/api/transactions")).json()
+    assert sum(row["description"] == "STARBUCKS" for row in ledger) == 2
+
+
+async def test_ofx_concurrent_imports_do_not_double_count(client):
+    accounts = (await client.get("/api/accounts")).json()
+    account_id = next(account["id"] for account in accounts if account["name"] == "Cash")
+    results = await gather(
+        _upload_statement(client, account_id=account_id),
+        _upload_statement(client, account_id=account_id),
+    )
+    assert sorted((result["imported"], result["skipped"]) for result in results) == [(0, 2), (2, 0)]
