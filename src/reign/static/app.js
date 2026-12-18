@@ -1,12 +1,13 @@
 const API = '';
 let activeProfile = localStorage.getItem('reign_profile') || 'default';
+let profileChangeVersion = 0;
 
 function profileHeaders(extra = {}) {
   return activeProfile === 'default' ? extra : { ...extra, 'X-Reign-Profile': activeProfile };
 }
 
-async function apiGet(path) {
-  const r = await fetch(API + path, { headers: profileHeaders() });
+async function apiGet(path, options = {}) {
+  const r = await apiFetch(path, options);
   if (!r.ok) throw new Error(await r.text());
   return r.json();
 }
@@ -334,11 +335,13 @@ async function renderDashboard(container, isCurrent) {
 
 // ============== TRANSACTIONS ==============
 async function renderTransactions(container) {
+  const profile = activeProfile;
   const [txs, accounts, categories] = await Promise.all([
     apiGet('/api/transactions?limit=200'),
-    apiGet('/api/accounts'),
+    apiGet('/api/accounts', { cache: 'no-store' }),
     apiGet('/api/categories'),
   ]);
+  if (profile !== activeProfile || currentView !== 'transactions') return;
 
   container.innerHTML = `
     <div class="bg-white dark:bg-gray-800 rounded-xl border dark:border-gray-700 shadow-sm overflow-hidden mb-4">
@@ -348,7 +351,7 @@ async function renderTransactions(container) {
           <div class="flex gap-2 flex-wrap">
             <button onclick="openTxModal()" class="text-sm px-3 py-2 bg-slate-900 text-white rounded-lg hover:bg-slate-800 font-medium">+ Add</button>
             <button onclick="openTransferModal()" class="text-sm px-3 py-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-500 font-medium">Transfer</button>
-            <select id="tx-account-filter" class="text-sm border dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200 rounded-lg px-3 py-2" onchange="applyTxFilters()">
+            <select id="tx-account-filter" class="text-sm border dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200 rounded-lg px-3 py-2" onchange="updateCsvImportControls(this.value); applyTxFilters()">
               <option value="">All accounts</option>
               ${accounts.map(a => `<option value="${a.id}">${escapeHtml(a.name)}</option>`).join('')}
             </select>
@@ -359,11 +362,6 @@ async function renderTransactions(container) {
             <select id="tx-tag-filter" class="text-sm border dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200 rounded-lg px-3 py-2" onchange="applyTxFilters()">
               <option value="">All tags</option>
             </select>
-            <label class="cursor-pointer inline-flex items-center gap-2 px-3 py-2 bg-blue-600 text-white text-sm font-medium rounded-lg hover:bg-blue-500 transition">
-              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12"/></svg>
-              Import CSV
-              <input type="file" accept=".csv" class="hidden" onchange="importCSV(this)">
-            </label>
             <button onclick="exportTransactions('csv')" class="text-sm px-3 py-2 border dark:border-gray-600 dark:text-gray-200 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700">Export CSV</button>
             <button onclick="exportTransactions('json')" class="text-sm px-3 py-2 border dark:border-gray-600 dark:text-gray-200 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700">Export JSON</button>
             <label class="cursor-pointer inline-flex items-center gap-2 px-3 py-2 bg-emerald-600 text-white text-sm font-medium rounded-lg hover:bg-emerald-500 transition">
@@ -371,6 +369,16 @@ async function renderTransactions(container) {
               <input type="file" accept=".csv,.ofx,.qfx" class="hidden" onchange="reconcileStatement(this)">
             </label>
           </div>
+        </div>
+        <div aria-label="CSV import" role="group" class="flex flex-wrap items-center gap-2">
+          <label for="tx-import-account" class="text-sm font-medium dark:text-gray-200">CSV import destination</label>
+          <select id="tx-import-account" class="max-w-full text-sm border dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200 rounded-lg px-3 py-2" onchange="updateCsvImportControls()">
+            <option value="" ${accounts.length === 1 ? '' : 'selected'}>Choose an account</option>
+            ${accounts.map(a => `<option value="${a.id}" ${accounts.length === 1 ? 'selected' : ''}>${escapeHtml(a.name)}</option>`).join('')}
+          </select>
+          <button id="tx-import-button" type="button" onclick="document.getElementById('tx-import-file').click()" class="px-3 py-2 bg-blue-600 text-white text-sm font-medium rounded-lg hover:bg-blue-500 disabled:opacity-50" ${accounts.length === 1 ? '' : 'disabled'}>Import CSV</button>
+          <input id="tx-import-file" type="file" accept=".csv" class="hidden" onchange="importCSV(this)">
+          <p id="import-status" role="status" class="text-sm text-gray-600 dark:text-gray-300">${accounts.length === 0 ? 'Create an account to import a CSV.' : ''}</p>
         </div>
         <div class="flex gap-2">
           <input id="tx-search" type="text" placeholder="Search transactions..." class="flex-1 text-sm border dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200 rounded-lg px-3 py-2" oninput="applyTxFilters()">
@@ -401,7 +409,6 @@ async function renderTransactions(container) {
         <button onclick="openBulkModal()" class="text-sm px-3 py-1.5 bg-blue-600 text-white rounded-lg hover:bg-blue-500">Edit Selected</button>
       </div>
     </div>
-    <div id="import-status" class="text-sm"></div>
   `;
 
   renderTxRows(txs);
@@ -461,6 +468,8 @@ function toggleTxDetails(id) {
 let currentTxs = [];
 
 async function applyTxFilters() {
+  const table = document.getElementById('tx-table-body');
+  const version = profileChangeVersion;
   const accountId = document.getElementById('tx-account-filter').value;
   const categoryId = document.getElementById('tx-category-filter').value;
   const tag = document.getElementById('tx-tag-filter').value;
@@ -478,6 +487,7 @@ async function applyTxFilters() {
   if (end) params.set('end_date', end);
 
   const txs = await apiGet('/api/transactions?' + params.toString());
+  if (!table?.isConnected || version !== profileChangeVersion) return;
   currentTxs = txs;
   renderTxRows(txs);
   populateTagFilter(txs);
@@ -1913,39 +1923,96 @@ async function deleteRecurring(id) {
 }
 
 // ============== IMPORT / EXPORT ==============
+function updateCsvImportControls(filteredAccountId) {
+  const picker = document.getElementById('tx-import-account');
+  const button = document.getElementById('tx-import-button');
+  if (filteredAccountId !== undefined && !picker.disabled) {
+    picker.value = filteredAccountId || (picker.options.length === 2 ? picker.options[1].value : '');
+  }
+  button.disabled = picker.disabled || !picker.value;
+}
+
 async function importCSV(input) {
   const file = input.files[0];
-  if (!file) return;
+  input.value = '';
+  if (!file || input.disabled) return;
 
-  const accounts = await apiGet('/api/accounts');
-  const accountId = accounts[0]?.id;
-  if (!accountId) { alert('Create an account first'); return; }
-
-  // Preview first (dry run writes nothing)
-  const previewForm = new FormData();
-  previewForm.append('file', file);
-  const pr = await apiFetch(`/api/transactions/import?account_id=${accountId}&dry_run=true`, { method: 'POST', body: previewForm });
-  const preview = await pr.json();
-  if (!pr.ok) {
-    alert('CSV parse error: ' + (preview.detail || 'Unknown'));
+  const picker = document.getElementById('tx-import-account');
+  const status = document.getElementById('import-status');
+  const accountId = picker.value;
+  if (!accountId) {
+    status.textContent = 'Choose an account before importing.';
     return;
   }
 
-  const confirmed = confirm(`Detected ${preview.total} transactions (${preview.format} format).\n\nFirst 10 rows preview:\n${preview.preview.map(r => `${r.date} | ${escapeHtml(r.description)} | ${r.amount} | ${r.category ? escapeHtml(r.category) : 'Uncategorized'}`).join('\n')}\n\nImport to account "${escapeHtml(accounts[0]?.name ?? '')}"?`);
-  if (!confirmed) return;
+  const accountName = picker.selectedOptions[0].text;
+  const profile = activeProfile;
+  const version = profileChangeVersion;
+  const isCurrent = () => input.isConnected && activeProfile === profile && version === profileChangeVersion;
+  const submit = dryRun => {
+    const form = new FormData();
+    form.append('file', file);
+    const params = new URLSearchParams({ account_id: accountId });
+    if (dryRun) params.set('dry_run', 'true');
+    return apiFetch(`/api/transactions/import?${params}`, {
+      method: 'POST',
+      headers: { 'X-Reign-Profile': profile },
+      body: form,
+    });
+  };
 
-  const status = document.getElementById('import-status');
-  status.textContent = 'Importing…';
-  const form = new FormData();
-  form.append('file', file);
-  const r = await apiFetch(`/api/transactions/import?account_id=${accountId}`, { method: 'POST', body: form });
-  const result = await r.json();
-  if (r.ok) {
+  let submitted = false;
+  input.disabled = true;
+  picker.disabled = true;
+  updateCsvImportControls();
+  status.textContent = `Previewing CSV for "${accountName}"…`;
+  try {
+    const previewResponse = await submit(true);
+    const preview = await previewResponse.json();
+    if (!isCurrent()) return;
+    if (!previewResponse.ok) {
+      status.textContent = 'Could not preview CSV: ' + (preview.detail || 'Import failed');
+      return;
+    }
+    const rows = (preview.preview || []).map(row =>
+      `${row.date} | ${row.description} | ${row.amount} | ${row.category || 'Uncategorized'}`
+    ).join('\n');
+    const confirmed = confirm(`Import to account "${accountName}"?\n\nDetected ${preview.total} transactions (${preview.format} format).\n\nFirst 10 new rows:\n${rows || 'No new rows in the preview.'}`);
+    if (!isCurrent()) return;
+    if (!confirmed) {
+      status.textContent = 'Import canceled. No transactions added.';
+      return;
+    }
+
+    status.textContent = `Importing to "${accountName}"…`;
+    submitted = true;
+    const response = await submit(false);
+    const result = await response.json();
+    if (!isCurrent()) return;
+    if (!response.ok) {
+      status.textContent = 'Error: ' + (result.detail || 'Import failed');
+      return;
+    }
     const skipped = result.skipped ? ` (${result.skipped} already imported, skipped)` : '';
-    status.textContent = '✓ ' + result.message + skipped;
-    renderView('transactions');
-  } else {
-    status.textContent = 'Error: ' + (result.detail || 'Import failed');
+    status.textContent = `${result.message} Destination: ${accountName}.${skipped}`;
+    try {
+      await applyTxFilters();
+    } catch {
+      if (isCurrent()) status.textContent += ' Refresh Transactions to see the imported rows.';
+    }
+  } catch {
+    if (isCurrent()) status.textContent = 'Could not complete the CSV request. Check Transactions before retrying.';
+  } finally {
+    if (input.isConnected) {
+      input.disabled = false;
+      picker.disabled = false;
+      updateCsvImportControls();
+      if (!isCurrent()) {
+        status.textContent = submitted
+          ? `Import was sent to "${accountName}". Check Transactions before retrying.`
+          : 'Import canceled because the profile changed.';
+      }
+    }
   }
 }
 
@@ -2321,6 +2388,7 @@ async function refreshProfileSelect() {
 async function switchProfile(slug) {
   const name = (slug || 'default').trim().toLowerCase();
   if (!name) return;
+  profileChangeVersion += 1;
   if (name !== 'default') {
     const r = await fetch(API + '/api/profiles', {
       method: 'POST',
