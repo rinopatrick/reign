@@ -1600,11 +1600,31 @@ function renderAccountForecastDates(results, data) {
     day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC',
   });
   const displayDate = date => dateFormatter.format(new Date(`${date}T00:00:00Z`));
+  const time = date => `<time datetime="${escapeHtml(date)}">${escapeHtml(displayDate(date))}</time>`;
+  const summaryValue = day => `<strong class="tabular-nums">${escapeHtml(money.format(day.closing_balance))}</strong> on ${time(day.date)}`;
+
+  // Ledger amounts are fixed-point decimals with at most two places. Compare in minor units without floating-point rounding.
+  const minorUnits = value => {
+    const [whole, fraction = ''] = value.split('.');
+    return BigInt(whole + fraction.padEnd(2, '0'));
+  };
+  let lowest = data.days[0];
+  let lowestAmount = minorUnits(lowest.closing_balance);
+  let firstBelowZero;
+  for (const day of data.days) {
+    const amount = minorUnits(day.closing_balance);
+    if (amount < lowestAmount) {
+      lowest = day;
+      lowestAmount = amount;
+    }
+    if (!firstBelowZero && amount < 0n) firstBelowZero = day;
+  }
+
   let opening = data.opening_balance;
   const rows = data.days.map(day => {
     const row = `
       <tr class="border-t dark:border-gray-700">
-        <th scope="row" class="py-2 px-3 font-normal text-left whitespace-nowrap"><time datetime="${escapeHtml(day.date)}">${escapeHtml(displayDate(day.date))}</time></th>
+        <th scope="row" class="py-2 px-3 font-normal text-left whitespace-nowrap">${time(day.date)}</th>
         <td class="py-2 px-3 text-right tabular-nums whitespace-nowrap">${escapeHtml(money.format(opening))}</td>
         <td class="py-2 px-3 text-right tabular-nums whitespace-nowrap">${escapeHtml(dailyChange.format(day.change))}</td>
         <td class="py-2 px-3 text-right font-semibold tabular-nums whitespace-nowrap">${escapeHtml(money.format(day.closing_balance))}</td>
@@ -1614,8 +1634,20 @@ function renderAccountForecastDates(results, data) {
   }).join('');
 
   results.innerHTML = `
-    <p class="mb-2 text-sm dark:text-gray-200">Opening balance as of <time datetime="${escapeHtml(data.as_of)}">${escapeHtml(displayDate(data.as_of))}</time>:
+    <p class="mb-2 text-sm dark:text-gray-200">Opening balance as of ${time(data.as_of)}:
       <strong class="tabular-nums">${escapeHtml(money.format(data.opening_balance))}</strong> (${escapeHtml(currency)})</p>
+    <section aria-label="Projected balance highlights" class="mb-3 rounded-lg border p-3 text-sm dark:border-gray-700 dark:text-gray-200">
+      <dl class="grid gap-2 sm:grid-cols-2">
+        <div>
+          <dt>Lowest projected closing balance</dt>
+          <dd>${summaryValue(lowest)}</dd>
+        </div>
+        <div>
+          <dt>First projected closing balance below zero</dt>
+          <dd>${firstBelowZero ? summaryValue(firstBelowZero) : 'None in the next 30 days.'}</dd>
+        </div>
+      </dl>
+    </section>
     <div role="region" aria-label="Daily projected balances" tabindex="0" class="max-h-96 overflow-auto border dark:border-gray-700 rounded-lg">
       <table class="w-full text-sm dark:text-gray-200" aria-label="30-day account balance forecast">
         <thead class="sticky top-0 bg-gray-50 dark:bg-gray-800">
