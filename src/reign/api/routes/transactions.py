@@ -8,7 +8,7 @@ from datetime import date as date_cls
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -298,43 +298,7 @@ async def import_csv(
     except CSVParseError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
 
-    repo = TransactionRepository(session)
-    transactions = _build_transactions(parsed, account_id)
-    existing = await repo.existing_external_ids(
-        account_id, [t.external_id for t in transactions if t.external_id]
-    )
-    fresh = [t for t in transactions if t.external_id not in existing]
-    skipped = len(transactions) - len(fresh)
-
-    if dry_run:
-        await categorize_transactions(session, fresh)
-        cats = {c.id: c.name for c in await CategoryRepository(session).list()}
-        return CSVImportResponse(
-            imported=0,
-            skipped=len(transactions),
-            message=f"Would import {len(fresh)} transactions from {fmt} format.",
-            preview=[
-                {
-                    "date": str(t.date),
-                    "description": t.description,
-                    "amount": str(t.amount),
-                    "category": cats.get(t.category_id),
-                }
-                for t in fresh[:10]
-            ],
-            format=fmt,
-            total=len(transactions),
-        )
-
-    if fresh:
-        await categorize_transactions(session, fresh)
-        await repo.create_many(fresh)
-
-    return CSVImportResponse(
-        imported=len(fresh),
-        skipped=skipped,
-        message=f"Imported {len(fresh)} transactions from {fmt} format.",
-    )
+    return await _finish_statement_import(session, account_id, fmt, parsed, dry_run=dry_run)
 
 
 def _statement_fingerprint(account_id: int, date_val, description: str, amount) -> str:
@@ -349,6 +313,13 @@ def _build_transactions(parsed: list[dict], account_id: int) -> list[Transaction
         date_val = item["date"]
         if isinstance(date_val, str):
             date_val = date_cls.fromisoformat(date_val)
+        if "external_id" in item:
+            # OFX rows with no usable bank ID have no safe dedupe key.
+            external_id = item["external_id"]
+        else:
+            external_id = _statement_fingerprint(
+                account_id, date_val, item["description"], item["amount"]
+            )
         transactions.append(
             Transaction(
                 date=date_val,
@@ -356,9 +327,7 @@ def _build_transactions(parsed: list[dict], account_id: int) -> list[Transaction
                 amount=item["amount"],
                 currency=item.get("currency", "IDR"),
                 account_id=account_id,
-                external_id=_statement_fingerprint(
-                    account_id, date_val, item["description"], item["amount"]
-                ),
+                external_id=external_id,
             )
         )
     return transactions
@@ -386,14 +355,40 @@ async def import_ofx(
         fmt, parsed = parse_ofx(bytes(content))
     except CSVParseError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
+    return await _finish_statement_import(session, account_id, fmt, parsed, dry_run=dry_run)
+
+
+async def _finish_statement_import(
+    session: AsyncSession, account_id: int, fmt: str, parsed: list[dict], *, dry_run: bool
+) -> CSVImportResponse:
+    """Preview or commit a bank statement while preserving format-specific identity rules."""
     transactions = _build_transactions(parsed, account_id)
+    repo = TransactionRepository(session)
+    if not dry_run:
+        # Serialize the lookup and insert so concurrent uploads cannot both add a seen key.
+        await session.execute(text("BEGIN IMMEDIATE"))
+    seen = await repo.existing_external_ids(
+        account_id, list({t.external_id for t in transactions if t.external_id})
+    )
+    fresh = []
+    for transaction in transactions:
+        if transaction.external_id:
+            if transaction.external_id in seen:
+                continue
+            if fmt == "ofx":
+                # Unlike a bank FITID, a CSV fingerprint can represent two real purchases
+                # within the same statement. Keep the legacy CSV behavior for such rows.
+                seen.add(transaction.external_id)
+        fresh.append(transaction)
+    skipped = len(transactions) - len(fresh)
+
     if dry_run:
-        await categorize_transactions(session, transactions)
+        await categorize_transactions(session, fresh)
         cats = {c.id: c.name for c in await CategoryRepository(session).list()}
         return CSVImportResponse(
             imported=0,
-            skipped=len(transactions),
-            message=f"Would import {len(transactions)} transactions from {fmt} format.",
+            skipped=skipped if fmt == "ofx" else len(transactions),
+            message=f"Would import {len(fresh)} transactions from {fmt} format.",
             preview=[
                 {
                     "date": str(t.date),
@@ -401,18 +396,18 @@ async def import_ofx(
                     "amount": str(t.amount),
                     "category": cats.get(t.category_id),
                 }
-                for t in transactions[:10]
+                for t in fresh[:10]
             ],
             format=fmt,
             total=len(transactions),
         )
-    if transactions:
-        await categorize_transactions(session, transactions)
-        await TransactionRepository(session).create_many(transactions)
+    if fresh:
+        await categorize_transactions(session, fresh)
+        await repo.create_many(fresh)
     return CSVImportResponse(
-        imported=len(transactions),
-        skipped=0,
-        message=f"Imported {len(transactions)} transactions from {fmt} format.",
+        imported=len(fresh),
+        skipped=skipped,
+        message=f"Imported {len(fresh)} transactions from {fmt} format.",
     )
 
 
