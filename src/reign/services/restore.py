@@ -17,8 +17,7 @@ from reign.domain.models import (
     TransactionSplit,
 )
 from reign.services.investment_backup import (
-    BACKUP_VERSION,
-    LEGACY_VERSIONS,
+    SUPPORTED_BACKUP_VERSIONS,
     InvestmentBundle,
     restore_investments,
     wipe_investments,
@@ -57,7 +56,7 @@ def validate_backup_shape(data: object) -> dict:
             status_code=422, detail="Expected a flat Reign backup, not a wrapped export"
         )
     version = data.get("version", 1)
-    if type(version) is not int or version not in (*LEGACY_VERSIONS, BACKUP_VERSION):
+    if type(version) is not int or version not in SUPPORTED_BACKUP_VERSIONS:
         raise HTTPException(status_code=422, detail="Unsupported backup version")
     if any(
         not isinstance(data.get(key), list) for key in ("accounts", "categories", "transactions")

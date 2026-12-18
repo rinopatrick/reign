@@ -6,7 +6,7 @@ from decimal import Decimal
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from reign.domain.models import Account, AppSetting, Category
+from reign.domain.models import Account, AppSetting, Category, HoldingIncomeRecord
 
 DEFAULT_CATEGORIES = [
     # Income
@@ -75,7 +75,7 @@ DEFAULT_CATEGORIES = [
 ]
 
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 # Ordered forward migrations: version -> async callable taking AsyncSession.
 # Runner executes every registered migrator from stored+1 to SCHEMA_VERSION
@@ -93,6 +93,19 @@ async def _migrate_to_v9_add_transaction_external_id(session: AsyncSession) -> N
 
 
 MIGRATIONS[9] = _migrate_to_v9_add_transaction_external_id
+
+
+async def _migrate_to_v10_create_holding_income(session: AsyncSession) -> None:
+    """Add a table without modifying holdings, prices, or existing transactions."""
+    connection = await session.connection()
+    await connection.run_sync(
+        lambda sync_connection: HoldingIncomeRecord.__table__.create(
+            sync_connection, checkfirst=True
+        )
+    )
+
+
+MIGRATIONS[10] = _migrate_to_v10_create_holding_income
 
 
 async def seed_categories(session: AsyncSession) -> None:

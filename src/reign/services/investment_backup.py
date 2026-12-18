@@ -10,10 +10,18 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from reign.domain.enums import Currency
-from reign.domain.models import Holding, PriceAlert, PricePoint
+from reign.domain.holding_income import (
+    INCOME_BACKUP_VERSION,
+    INCOME_COLLECTION,
+    HoldingIncome,
+    validate_income_restore,
+)
+from reign.domain.models import Holding, HoldingIncomeRecord, PriceAlert, PricePoint
+from reign.services.holding_income import income_receipt
 
 BACKUP_VERSION = 3
 LEGACY_VERSIONS = (1, 2)
+SUPPORTED_BACKUP_VERSIONS = (*LEGACY_VERSIONS, BACKUP_VERSION, INCOME_BACKUP_VERSION)
 LEDGER_SECTIONS = (
     "accounts",
     "categories",
@@ -62,6 +70,7 @@ class InvestmentBundle(BaseModel):
     holdings: list[_Holding]
     price_points: list[_PricePoint]
     price_alerts: list[_PriceAlert]
+    income: tuple[HoldingIncome, ...] | None = None
 
 
 def _row_ids(rows: list) -> set[int]:
@@ -72,13 +81,13 @@ def _row_ids(rows: list) -> set[int]:
 
 
 def load_investment_bundle(data: dict) -> InvestmentBundle | None:
-    """Return a validated v3 bundle; old backups have no investment data."""
+    """Validate investment data in v3/v4; old backups have no investment data."""
     version = data.get("version", 1)
     if not isinstance(version, int) or isinstance(version, bool):
         raise HTTPException(status_code=422, detail="Invalid backup version")
-    if version in LEGACY_VERSIONS and not any(key in data for key in TABLES):
+    if version in LEGACY_VERSIONS and not any(key in data for key in (*TABLES, INCOME_COLLECTION)):
         return None
-    if version != BACKUP_VERSION:
+    if version not in (BACKUP_VERSION, INCOME_BACKUP_VERSION):
         raise HTTPException(status_code=422, detail="Unsupported backup version")
     try:
         investments = InvestmentBundle.model_validate({name: data.get(name) for name in TABLES})
@@ -107,7 +116,11 @@ def load_investment_bundle(data: dict) -> InvestmentBundle | None:
             raise HTTPException(
                 status_code=422, detail="Investment history references unknown holding"
             )
-    return investments
+    try:
+        income = validate_income_restore(data, holding_ids, destination_has_income=False)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid dividend backup data") from exc
+    return investments.model_copy(update={"income": income})
 
 
 def _portable_value(value):
@@ -128,11 +141,18 @@ async def collect_investments(session: AsyncSession) -> dict:
             {name: _portable_value(getattr(row, name)) for name in schema.model_fields}
             for row in rows
         ]
+    income_records = (
+        await session.scalars(select(HoldingIncomeRecord).order_by(HoldingIncomeRecord.id))
+    ).all()
+    if income_records:
+        sections[INCOME_COLLECTION] = [
+            income_receipt(row).model_dump(mode="json") for row in income_records
+        ]
     return sections
 
 
 async def wipe_investments(session: AsyncSession) -> None:
-    for model in (PriceAlert, PricePoint, Holding):
+    for model in (HoldingIncomeRecord, PriceAlert, PricePoint, Holding):
         await session.execute(delete(model))
 
 
@@ -156,5 +176,18 @@ async def restore_investments(
                     holding_id=holding_ids[item.holding_id],
                 )
                 for item in records
+            ]
+        )
+
+    if bundle.income is not None:
+        session.add_all(
+            [
+                HoldingIncomeRecord(
+                    holding_id=holding_ids[item.holding_id],
+                    paid_on=item.paid_on,
+                    amount=format(item.amount, "f"),
+                    currency=item.currency,
+                )
+                for item in bundle.income
             ]
         )

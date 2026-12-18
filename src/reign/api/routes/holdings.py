@@ -5,7 +5,7 @@ from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -15,6 +15,7 @@ from reign.config import settings as app_settings
 from reign.domain.enums import Currency
 from reign.domain.models import Holding, PriceAlert, PricePoint, PushSubscription
 from reign.exceptions import NotFoundError
+from reign.services.holding_income import has_income
 from reign.services.market import fetch_price, resolve_yahoo_symbol
 from reign.services.notify import notify_alert_fired, send_push_alerts, vapid_configured
 
@@ -264,9 +265,14 @@ async def holding_history(
 
 @router.delete("/{holding_id}")
 async def delete_holding(holding_id: int, session: AsyncSession = Depends(profile_session)):
+    await session.execute(text("BEGIN IMMEDIATE"))
     h = await session.get(Holding, holding_id)
     if not h:
         raise HTTPException(status_code=404, detail=f"Holding {holding_id} not found")
+    if await has_income(session, holding_id=holding_id):
+        raise HTTPException(
+            status_code=409, detail="This holding has dividend receipts and cannot be deleted"
+        )
     await session.delete(h)
     await session.commit()
     return {"message": "Holding deleted"}
