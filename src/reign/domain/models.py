@@ -1,6 +1,6 @@
 """SQLAlchemy domain models."""
 
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Optional
 
@@ -177,6 +177,20 @@ class Holding(Base):
     prices: Mapped[list["PricePoint"]] = relationship(
         back_populates="holding", cascade="all, delete-orphan", order_by="PricePoint.at"
     )
+
+
+class HoldingIncomeRecord(Base):
+    """A paid investment receipt with exact Decimal text storage."""
+
+    __tablename__ = "holding_income"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    holding_id: Mapped[int] = mapped_column(
+        ForeignKey("holdings.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    paid_on: Mapped[date] = mapped_column(Date, nullable=False)
+    amount: Mapped[str] = mapped_column(String(64), nullable=False)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False)
 
 
 class PricePoint(Base):

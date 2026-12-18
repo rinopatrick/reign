@@ -34,6 +34,7 @@ from reign.api.routes.holdings import _fire_alert_if_hit
 from reign.api.routes.profiles import _profiles_root
 from reign.api.routes.reports import bump_sankey_cache
 from reign.config import settings
+from reign.domain.holding_income import INCOME_BACKUP_VERSION, INCOME_COLLECTION
 from reign.domain.models import (
     Budget,
     Holding,
@@ -44,6 +45,7 @@ from reign.domain.models import (
     TransactionSplit,
 )
 from reign.exceptions import ProfileError
+from reign.services.holding_income import has_income
 from reign.services.investment_backup import (
     BACKUP_VERSION,
     collect_investments,
@@ -148,9 +150,10 @@ async def _collect_backup_data(session) -> dict:
     recurring = result.scalars().all()
     result = await session.execute(select(TransactionSplit))
     splits = result.scalars().all()
+    investments = await collect_investments(session)
     return {
-        "version": BACKUP_VERSION,
-        **await collect_investments(session),
+        "version": INCOME_BACKUP_VERSION if INCOME_COLLECTION in investments else BACKUP_VERSION,
+        **investments,
         "accounts": [
             {
                 "id": a.id,
@@ -422,9 +425,15 @@ async def export_backup(request: Request):
     )
 
 
-async def _guard_legacy_restore(session: AsyncSession, *, full_investments: bool = False) -> None:
-    """Reserve the restore transaction before checking for holdings that would be stranded."""
+async def _guard_legacy_restore(
+    session: AsyncSession, *, full_investments: bool = False, full_income: bool = False
+) -> None:
+    """Reserve write access before checking that this format preserves existing history."""
     await session.execute(text("BEGIN IMMEDIATE"))
+    if not full_income and await has_income(session):
+        raise HTTPException(
+            status_code=409, detail="This backup would discard existing dividend receipts"
+        )
     if not full_investments and await session.scalar(select(Holding.id).limit(1)) is not None:
         raise HTTPException(
             status_code=409,
@@ -456,15 +465,20 @@ async def import_backup(request: Request, file: UploadFile = File(...), *, dry_r
     data = validate_backup_shape(raw)
     investments = load_investment_bundle(data)
     counts = restore_counts(data)
+    full_income = investments is not None and investments.income is not None
     if investments is not None:
         counts["holdings"] = len(investments.holdings)
+        if investments.income is not None:
+            counts[INCOME_COLLECTION] = len(investments.income)
     if dry_run:
         return {"message": "Dry run OK", "would_restore": counts}
 
     profile = _req_profile(request)
     async with _session_for_request(request) as session:
         try:
-            await _guard_legacy_restore(session, full_investments=investments is not None)
+            await _guard_legacy_restore(
+                session, full_investments=investments is not None, full_income=full_income
+            )
             backups_dir = _backups_dir(profile)
             snapshot_path = await _snapshot_current(session, backups_dir)
             await run_restore(session, data, investments=investments)
@@ -485,6 +499,7 @@ async def import_backup(request: Request, file: UploadFile = File(...), *, dry_r
         "transactions": counts["transactions"],
         "snapshot": snapshot_path,
         **({"holdings": counts["holdings"]} if investments is not None else {}),
+        **({INCOME_COLLECTION: counts[INCOME_COLLECTION]} if full_income else {}),
     }
 
 

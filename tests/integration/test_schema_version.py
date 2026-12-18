@@ -78,7 +78,7 @@ async def test_schema_version_newer_db_rejected():
 
 
 @pytest.mark.asyncio
-async def test_schema_version_v8_upgrades_to_v9_without_data_loss(tmp_path):
+async def test_schema_version_v8_upgrades_without_data_loss(tmp_path):
     """v8 DB with one transaction upgrades; row kept, external_id readable."""
     db_path = tmp_path / "v8.db"
     engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
@@ -103,7 +103,7 @@ async def test_schema_version_v8_upgrades_to_v9_without_data_loss(tmp_path):
         await s.commit()
     async with factory() as s:
         v = await ensure_schema_version(s)
-        assert v == 9
+        assert v == SCHEMA_VERSION
     async with factory() as s:
         txs = (await s.execute(select(Transaction))).scalars().all()
         assert len(txs) == 1
@@ -112,5 +112,5 @@ async def test_schema_version_v8_upgrades_to_v9_without_data_loss(tmp_path):
         row = (
             await s.execute(select(AppSetting).where(AppSetting.key == "schema_version"))
         ).scalar_one()
-        assert row.value == "9"
+        assert row.value == str(SCHEMA_VERSION)
     await engine.dispose()
