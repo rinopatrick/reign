@@ -27,7 +27,6 @@ from reign.adapters.repository import (
     AccountRepository,
     CategoryRepository,
     GoalRepository,
-    TransactionListFilter,
     TransactionRepository,
 )
 from reign.api.routes.holdings import _fire_alert_if_hit
@@ -40,6 +39,7 @@ from reign.domain.models import (
     PriceAlert,
     PricePoint,
     RecurringTransaction,
+    Transaction,
     TransactionSplit,
 )
 from reign.exceptions import ProfileError
@@ -129,8 +129,10 @@ async def _collect_backup_data(session) -> dict:
     """Single place that builds the full backup payload (no duplication)."""
     accounts = await AccountRepository(session).list()
     categories = await CategoryRepository(session).list()
-    tx_filters = TransactionListFilter(include_deleted=True)
-    transactions = await TransactionRepository(session).list(tx_filters)
+    # A full snapshot includes every transaction, even soft-deleted rows.
+    transactions = (
+        await session.scalars(select(Transaction).order_by(Transaction.id.desc()))
+    ).all()
     goals = await GoalRepository(session).list()
     result = await session.execute(select(Budget))
     budgets = result.scalars().all()
