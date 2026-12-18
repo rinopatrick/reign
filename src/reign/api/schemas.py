@@ -193,6 +193,20 @@ class ForecastResponse(BaseModel):
     recurring: list[RecurringOut]
 
 
+class AccountForecastDay(BaseModel):
+    date: _Date
+    change: Decimal
+    closing_balance: Decimal
+
+
+class AccountForecastResponse(BaseModel):
+    account_id: int
+    currency: str
+    as_of: date
+    opening_balance: Decimal
+    days: list[AccountForecastDay]
+
+
 class BulkIds(BaseModel):
     ids: list[int]
 
