@@ -6,7 +6,7 @@
 - Versioned cache name: bump APP_VERSION on shell changes.
 */
 
-const APP_VERSION = "v0.4.0-pwa3";
+const APP_VERSION = "v0.4.0-pwa4";
 const SHELL_CACHE = `reign-shell-${APP_VERSION}`;
 const API_CACHE = `reign-api-${APP_VERSION}`;
 const SHELL_URLS = ["/", "/static/index.html", "/static/app.js", "/static/manifest.webmanifest"];
