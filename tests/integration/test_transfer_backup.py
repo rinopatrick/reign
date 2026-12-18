@@ -2,12 +2,15 @@
 
 import io
 import json
-from datetime import datetime
+from datetime import date, datetime
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import insert
 
+from reign.adapters.database import AsyncSessionLocal
 from reign.api.app import app
+from reign.domain.models import Transaction
 
 
 @pytest.fixture
@@ -57,6 +60,46 @@ async def test_transfer_and_backup_roundtrip(client):
     )
     assert r.status_code == 200
     assert r.json()["transactions"] >= 2
+
+
+@pytest.mark.asyncio
+async def test_backup_roundtrip_includes_more_than_one_page(client):
+    account_id = (await client.get("/api/accounts")).json()[0]["id"]
+    count = 501
+    names = [f"backup-row-{index}" for index in range(count)]
+    async with AsyncSessionLocal() as session:
+        await session.execute(
+            insert(Transaction),
+            [
+                {
+                    "account_id": account_id,
+                    "date": date(2026, 4, 1),
+                    "description": name,
+                    "amount": -1,
+                    "is_deleted": index == 0,
+                }
+                for index, name in enumerate(names)
+            ],
+        )
+        await session.commit()
+
+    exported = await client.get("/api/backup")
+    assert exported.status_code == 200
+    rows = exported.json()["transactions"]
+    assert len(rows) == count
+    assert [row["description"] for row in rows] == names[::-1]
+    assert rows[-1]["is_deleted"] is True
+
+    restored = await client.post(
+        "/api/restore", files={"file": ("backup.json", exported.content, "application/json")}
+    )
+    assert restored.status_code == 200
+    assert restored.json()["transactions"] == count
+    after = (await client.get("/api/backup")).json()["transactions"]
+    assert len(after) == count
+    assert {row["description"]: row["is_deleted"] for row in after} == {
+        name: index == 0 for index, name in enumerate(names)
+    }
 
 
 @pytest.mark.asyncio
