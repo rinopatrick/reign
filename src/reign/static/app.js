@@ -1488,7 +1488,144 @@ async function loadSparklines() {
 
 // ============== FORECAST ==============
 async function renderForecast(container) {
-  const data = await apiGet('/api/forecast?currency=IDR');
+  container.innerHTML = `
+    <section aria-labelledby="account-forecast-title" class="bg-white dark:bg-gray-800 rounded-xl border dark:border-gray-700 p-4 md:p-5 shadow-sm mb-6">
+      <h3 id="account-forecast-title" class="text-sm font-semibold dark:text-gray-200">30-Day Account Balance Forecast</h3>
+      <p id="account-forecast-scope" class="mt-1 text-sm text-gray-600 dark:text-gray-400">
+        Projects active monthly recurring transactions only. Excludes future-dated ledger entries,
+        FX conversion and unscheduled spending. No transactions are created.
+      </p>
+      <div class="mt-4 flex flex-wrap items-center gap-2">
+        <label for="forecast-account" class="text-sm font-medium dark:text-gray-200">Account</label>
+        <select id="forecast-account" class="min-w-0 max-w-full border dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200 rounded-lg px-3 py-1.5 text-sm" aria-describedby="account-forecast-scope" aria-controls="account-forecast-results" disabled></select>
+      </div>
+      <p id="account-forecast-status" role="status" class="mt-3 text-sm text-gray-600 dark:text-gray-400">Loading accounts…</p>
+      <div id="account-forecast-results" class="mt-3" aria-busy="true"></div>
+    </section>
+    <div id="forecast-summary"><p role="status" class="text-sm text-gray-500 dark:text-gray-400">Loading monthly forecast…</p></div>
+  `;
+
+  const calendar = container.querySelector('section');
+  const summary = container.querySelector('#forecast-summary');
+  await Promise.all([
+    renderAccountForecast(calendar),
+    renderForecastSummary(summary).catch(() => {
+      if (summary.isConnected) summary.innerHTML = '<p role="status" class="text-sm text-gray-600 dark:text-gray-400">Could not load the 3-month cash flow forecast.</p>';
+    }),
+  ]);
+}
+
+async function forecastGet(path, signal) {
+  // Account IDs repeat across local profiles. Do not use an offline cached response.
+  const response = await apiFetch(path, { cache: 'no-store', signal });
+  if (!response.ok) throw new Error('Forecast request failed');
+  return response.json();
+}
+
+async function renderAccountForecast(section) {
+  const picker = section.querySelector('#forecast-account');
+  const status = section.querySelector('#account-forecast-status');
+  const results = section.querySelector('#account-forecast-results');
+  let pending;
+
+  function setStatus(message, busy = false) {
+    status.textContent = message;
+    status.classList.remove('sr-only');
+    results.setAttribute('aria-busy', String(busy));
+  }
+
+  async function loadAccount() {
+    pending?.abort();
+    const accountId = picker.value;
+    const request = new AbortController();
+    pending = request;
+    results.replaceChildren();
+    setStatus('Loading account forecast…', true);
+    try {
+      const data = await forecastGet(`/api/forecast/accounts/${encodeURIComponent(accountId)}`, request.signal);
+      if (request.signal.aborted || !section.isConnected) return;
+      if (String(data.account_id) !== accountId) throw new Error('Unexpected forecast account');
+      if (!data.days.length) {
+        setStatus('No forecast dates are available for this account.');
+        return;
+      }
+      renderAccountForecastDates(results, data);
+      setStatus(`Forecast loaded for ${picker.selectedOptions[0].text}.`);
+      status.classList.add('sr-only');
+    } catch {
+      if (!request.signal.aborted && section.isConnected) {
+        setStatus('Could not load this account forecast. Select another account or reopen Forecast to retry.');
+      }
+    }
+  }
+
+  try {
+    const accounts = await forecastGet('/api/accounts');
+    if (!section.isConnected) return;
+    if (!accounts.length) {
+      setStatus('No accounts available. Add an account to see a forecast.');
+      return;
+    }
+    picker.replaceChildren(...accounts.map(account => new Option(`${account.name} (${account.currency})`, account.id)));
+    picker.disabled = false;
+    picker.addEventListener('change', loadAccount);
+    await loadAccount();
+  } catch {
+    if (section.isConnected) setStatus('Could not load accounts. Reopen Forecast to retry.');
+  }
+}
+
+function renderAccountForecastDates(results, data) {
+  const currency = data.currency;
+  const moneyOptions = {
+    style: 'currency',
+    currency,
+    currencyDisplay: currency === 'IDR' ? 'symbol' : 'code',
+    minimumFractionDigits: currency === 'IDR' ? 0 : 2,
+    maximumFractionDigits: 2,
+  };
+  const locale = currency === 'IDR' ? 'id-ID' : 'en-US';
+  const money = new Intl.NumberFormat(locale, moneyOptions);
+  const dailyChange = new Intl.NumberFormat(locale, { ...moneyOptions, signDisplay: 'exceptZero' });
+  const dateFormatter = new Intl.DateTimeFormat('en-GB', {
+    day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC',
+  });
+  const displayDate = date => dateFormatter.format(new Date(`${date}T00:00:00Z`));
+  let opening = data.opening_balance;
+  const rows = data.days.map(day => {
+    const row = `
+      <tr class="border-t dark:border-gray-700">
+        <th scope="row" class="py-2 px-3 font-normal text-left whitespace-nowrap"><time datetime="${escapeHtml(day.date)}">${escapeHtml(displayDate(day.date))}</time></th>
+        <td class="py-2 px-3 text-right tabular-nums whitespace-nowrap">${escapeHtml(money.format(opening))}</td>
+        <td class="py-2 px-3 text-right tabular-nums whitespace-nowrap">${escapeHtml(dailyChange.format(day.change))}</td>
+        <td class="py-2 px-3 text-right font-semibold tabular-nums whitespace-nowrap">${escapeHtml(money.format(day.closing_balance))}</td>
+      </tr>`;
+    opening = day.closing_balance;
+    return row;
+  }).join('');
+
+  results.innerHTML = `
+    <p class="mb-2 text-sm dark:text-gray-200">Opening balance as of <time datetime="${escapeHtml(data.as_of)}">${escapeHtml(displayDate(data.as_of))}</time>:
+      <strong class="tabular-nums">${escapeHtml(money.format(data.opening_balance))}</strong> (${escapeHtml(currency)})</p>
+    <div role="region" aria-label="Daily projected balances" tabindex="0" class="max-h-96 overflow-auto border dark:border-gray-700 rounded-lg">
+      <table class="w-full text-sm dark:text-gray-200" aria-label="30-day account balance forecast">
+        <thead class="sticky top-0 bg-gray-50 dark:bg-gray-800">
+          <tr>
+            <th scope="col" class="py-2 px-3 text-left">Date</th>
+            <th scope="col" class="py-2 px-3 text-right">Opening</th>
+            <th scope="col" class="py-2 px-3 text-right whitespace-nowrap">Daily change</th>
+            <th scope="col" class="py-2 px-3 text-right">Closing</th>
+          </tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+  `;
+}
+
+async function renderForecastSummary(container) {
+  const data = await forecastGet('/api/forecast?currency=IDR');
+  if (!container.isConnected) return;
   container.innerHTML = `
     <div class="bg-white dark:bg-gray-800 rounded-xl border dark:border-gray-700 p-5 shadow-sm">
       <h3 class="text-sm font-semibold mb-4 dark:text-gray-200">3-Month Cash Flow Forecast</h3>
@@ -1520,7 +1657,7 @@ async function renderForecast(container) {
   `;
 
   if (data.months && data.months.length > 0) {
-    const ctx = document.getElementById('forecastChart').getContext('2d');
+    const ctx = container.querySelector('#forecastChart').getContext('2d');
     const isDark = document.documentElement.classList.contains('dark');
     const gridColor = isDark ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.05)';
     const textColor = isDark ? '#9ca3af' : '#6b7280';

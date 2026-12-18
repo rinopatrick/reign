@@ -290,6 +290,26 @@ class TransactionRepository:
             "net": income + expense,
         }
 
+    async def get_account_ledger_total(
+        self, account_id: int, currency: str, through: date
+    ) -> Decimal:
+        """Sum posted rows in their account currency, including its transfer legs."""
+        stmt = (
+            select(Transaction.amount)
+            .where(
+                Transaction.account_id == account_id,
+                Transaction.currency == currency,
+                Transaction.is_deleted.is_(False),
+                Transaction.date <= through,
+            )
+            .execution_options(yield_per=500)
+        )
+        amounts = await self._session.stream_scalars(stmt)
+        total = Decimal("0")
+        async for amount in amounts:
+            total += amount
+        return total
+
     async def get_balance_total(self, currency: str = "IDR") -> Decimal:
         """Sum of all non-deleted, non-transfer amounts for net-worth."""
         stmt = (
@@ -467,6 +487,16 @@ class RecurringRepository:
             .where(RecurringTransaction.active.is_(True))
         )
         return result.scalars().all()
+
+    async def list_active_for_account(
+        self, account_id: int, currency: str
+    ) -> Sequence[RecurringTransaction]:
+        stmt = select(RecurringTransaction).where(
+            RecurringTransaction.account_id == account_id,
+            RecurringTransaction.currency == currency,
+            RecurringTransaction.active.is_(True),
+        )
+        return (await self._session.scalars(stmt)).all()
 
     async def create(self, rec: RecurringTransaction) -> RecurringTransaction:
         self._session.add(rec)

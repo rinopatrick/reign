@@ -6,7 +6,7 @@
 - Versioned cache name: bump APP_VERSION on shell changes.
 */
 
-const APP_VERSION = "v0.4.0-pwa1";
+const APP_VERSION = "v0.4.0-pwa2";
 const SHELL_CACHE = `reign-shell-${APP_VERSION}`;
 const API_CACHE = `reign-api-${APP_VERSION}`;
 const SHELL_URLS = ["/", "/static/index.html", "/static/app.js", "/static/manifest.webmanifest"];
@@ -82,7 +82,8 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
   if (url.origin !== self.location.origin) return;
   if (isApiRequest(url)) {
-    event.respondWith(networkFirst(event.request));
+    // Explicitly uncached profile-sensitive reads must not fall back to a shared URL cache.
+    if (event.request.cache !== "no-store") event.respondWith(networkFirst(event.request));
   } else if (isShellRequest(url)) {
     event.respondWith(cacheFirst(event.request));
   }
