@@ -104,7 +104,16 @@ async def _fixture_api(route, path, state, fetching_idr, release_idr):
         if state["mode"] == "forecast-error":
             await route.fulfill(status=500)
         else:
-            await route.fulfill(json=_projection(account_id, empty=state["mode"] == "no-days"))
+            projection = _projection(account_id, empty=state["mode"] == "no-days")
+            if state["mode"] == "balance-highlights":
+                closing = (
+                    ("9007199254740993.01", "9007199254740993.00")
+                    if account_id == 1
+                    else ("-0.00", "-0.01", "0.00", "-100.53")
+                )
+                for index, day in enumerate(projection["days"]):
+                    day["closing_balance"] = closing[min(index, len(closing) - 1)]
+            await route.fulfill(json=projection)
     elif path == "/api/dashboard/summary":
         await route.fulfill(json={"month_income": 0, "month_expense": 0, "month_net": 0})
     elif path == "/api/reports/sankey":
@@ -169,3 +178,29 @@ async def test_account_forecast_distinguishes_load_failure_from_empty_data(forec
         await expect(status).to_contain_text(expected)
         await expect(region.get_by_role("table")).to_have_count(0)
         await expect(page.get_by_role("heading", name="3-Month Cash Flow Forecast")).to_be_visible()
+
+
+async def test_account_forecast_balance_highlights_use_first_negative_and_exact_decimals(
+    forecast_page,
+):
+    page, expect, state, _, release_idr, methods, page_errors = forecast_page
+    state["mode"] = "balance-highlights"
+    await page.get_by_role("link", name="Forecast").click()
+    highlights = page.get_by_role("region", name="Projected balance highlights")
+    await expect(
+        highlights.get_by_text("Lowest projected closing balance", exact=True)
+    ).to_be_visible()
+    await expect(highlights.get_by_text("USD 9,007,199,254,740,993.00", exact=True)).to_be_visible()
+    await expect(highlights.locator("time").first).to_have_attribute("datetime", "2026-12-20")
+    await expect(highlights.locator("time").first).to_have_text("20 Dec 2026")
+    await expect(highlights.get_by_text("None in the next 30 days.", exact=True)).to_be_visible()
+    await expect(highlights.locator("time")).to_have_count(1)
+
+    release_idr.set()
+    await page.get_by_role("combobox", name="Account").select_option("2")
+    await expect(highlights.get_by_text("-Rp\u00a0100,53", exact=True)).to_be_visible()
+    await expect(highlights.get_by_text("-Rp\u00a00,01", exact=True)).to_be_visible()
+    await expect(highlights.locator("time").nth(0)).to_have_attribute("datetime", "2026-12-22")
+    await expect(highlights.locator("time").nth(1)).to_have_attribute("datetime", "2026-12-20")
+    assert set(methods) == {"GET"}
+    assert not page_errors
