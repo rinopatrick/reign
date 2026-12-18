@@ -6,7 +6,7 @@
 - Versioned cache name: bump APP_VERSION on shell changes.
 */
 
-const APP_VERSION = "v0.4.0-pwa1";
+const APP_VERSION = "v0.4.0-pwa2";
 const SHELL_CACHE = `reign-shell-${APP_VERSION}`;
 const API_CACHE = `reign-api-${APP_VERSION}`;
 const SHELL_URLS = ["/", "/static/index.html", "/static/app.js", "/static/manifest.webmanifest"];
@@ -15,7 +15,7 @@ self.addEventListener("install", (event) => {
   event.waitUntil(
     caches
       .open(SHELL_CACHE)
-      .then((cache) => cache.addAll(SHELL_URLS))
+      .then((cache) => cache.addAll(SHELL_URLS.map((url) => new Request(url, { cache: "reload" }))))
       .then(() => self.skipWaiting()),
   );
 });

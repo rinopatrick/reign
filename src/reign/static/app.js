@@ -110,6 +110,7 @@ function toggleContrast() {
 
 // Navigation
 let currentView = 'dashboard';
+let viewRenderVersion = 0;
 
 function navigate(view) {
   currentView = view;
@@ -130,10 +131,12 @@ function navigate(view) {
 }
 
 async function renderView(view) {
+  const version = ++viewRenderVersion;
+  const isCurrent = () => version === viewRenderVersion;
   const content = document.getElementById('content');
   content.innerHTML = '<div class="text-gray-400 dark:text-gray-500">Loading...</div>';
   try {
-    if (view === 'dashboard') await renderDashboard(content);
+    if (view === 'dashboard') await renderDashboard(content, isCurrent);
     else if (view === 'transactions') await renderTransactions(content);
     else if (view === 'accounts') await renderAccounts(content);
     else if (view === 'budgets') await renderBudgets(content);
@@ -146,23 +149,27 @@ async function renderView(view) {
     else if (view === 'reports') await renderReports(content);
     else if (view === 'settings') await renderSettings(content);
   } catch (e) {
-    content.innerHTML = `<div class="text-red-500">Error: ${escapeHtml(e.message)}</div>`;
+    if (isCurrent()) {
+      content.innerHTML = `<div class="text-red-500">Error: ${escapeHtml(e.message)}</div>`;
+    }
   }
 }
 
 // ============== DASHBOARD ==============
-async function renderDashboard(container) {
+async function renderDashboard(container, isCurrent) {
   const now = new Date();
   const [summary, categories, trends] = await Promise.all([
     apiGet('/api/dashboard/summary?currency=IDR'),
     apiGet('/api/dashboard/categories?currency=IDR'),
     apiGet('/api/dashboard/trends?currency=IDR'),
   ]);
+  if (!isCurrent()) return;
 
   // Fetch extra stats
   const txs = await apiGet('/api/transactions?limit=5');
   const recs = await apiGet('/api/recurring');
   const budgets = await apiGet(`/api/budgets?year=${now.getFullYear()}&month=${now.getMonth()+1}`);
+  if (!isCurrent()) return;
   const overBudgets = budgets.filter(b => (Math.abs(Number(b.spent || 0)) / Number(b.amount)) > 0.9);
 
   const netColor = summary.month_net >= 0 ? 'text-emerald-600' : 'text-rose-600';
@@ -305,8 +312,9 @@ async function renderDashboard(container) {
   }
 
   await renderSankey();
+  if (!isCurrent()) return;
 
-  const txContainer = document.getElementById('recent-tx');
+  const txContainer = container.querySelector('#recent-tx');
   if (txs.length === 0) {
     txContainer.innerHTML = '<p class="text-sm text-gray-400">No transactions yet. Import a CSV to get started.</p>';
   } else {
@@ -1390,6 +1398,7 @@ async function renderSankey() {
     fillSankeyPeriod();
     const { year, month } = reportPeriod();
     const d = await apiGet(`/api/reports/sankey?year=${year}&month=${month}`);
+    if (!el.isConnected) return;
     if (!d.links.length) {
       el.innerHTML = '<p class="text-sm text-gray-400">Belum ada arus kas bulan ini.</p>';
       return;
@@ -1426,10 +1435,10 @@ async function renderSankey() {
         ${saved ? row('Sisa', saved.value, '#10b981', Math.max((Number(saved.value) / total) * 100, 1.5).toFixed(1), ' <button class="text-blue-600 hover:underline" onclick="drillSaved()">Lihat</button>') : ''}
       </div>
       <div id="sankey-detail" class="mt-3"></div>`;
-    const detail = document.getElementById('sankey-detail');
+    const detail = el.querySelector('#sankey-detail');
     if (detail) detail.dataset.sankey = JSON.stringify({ links: d.links, total_in: d.total_in, total_out: d.total_out });
   } catch {
-    el.innerHTML = '<p class="text-sm text-gray-400">Sankey gagal dimuat.</p>';
+    if (el.isConnected) el.innerHTML = '<p class="text-sm text-gray-400">Sankey gagal dimuat.</p>';
   }
 }
 
