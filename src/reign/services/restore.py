@@ -44,6 +44,25 @@ def validate_backup_shape(data: object) -> dict:
     """Validate top-level shape + FK references; raise 422 on bad payload."""
     if not isinstance(data, dict):
         raise HTTPException(status_code=422, detail="Invalid backup shape")
+    # A missing collection must not be treated as a request to empty that table.
+    if "kind" in data or "backup" in data:
+        raise HTTPException(
+            status_code=422, detail="Expected a flat Reign backup, not a wrapped export"
+        )
+    version = data.get("version", 1)
+    if type(version) is not int or version not in (1, 2):
+        raise HTTPException(status_code=422, detail="Unsupported backup version")
+    if any(
+        not isinstance(data.get(key), list) for key in ("accounts", "categories", "transactions")
+    ):
+        raise HTTPException(
+            status_code=422, detail="Backup requires account, category and transaction arrays"
+        )
+    if any(
+        key in data and not isinstance(data[key], list)
+        for key in ("splits", "budgets", "goals", "recurring")
+    ):
+        raise HTTPException(status_code=422, detail="Backup collections must be arrays")
     cat_ids = {c.get("id") for c in data.get("categories", []) if isinstance(c, dict)}
     acc_ids = {a.get("id") for a in data.get("accounts", []) if isinstance(a, dict)}
     for t in data.get("transactions", []):
