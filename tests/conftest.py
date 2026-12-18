@@ -42,6 +42,9 @@ async def init_test_db(db_path: str):
 
 
 _CLEAN_TABLES = (
+    "price_alerts",
+    "price_points",
+    "holdings",
     "transaction_splits",
     "transactions",
     "budgets",
