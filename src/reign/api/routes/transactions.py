@@ -394,6 +394,7 @@ async def _finish_statement_import(
                     "date": str(t.date),
                     "description": t.description,
                     "amount": str(t.amount),
+                    "currency": t.currency,
                     "category": cats.get(t.category_id),
                 }
                 for t in fresh[:10]

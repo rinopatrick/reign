@@ -1,4 +1,4 @@
-"""Browser regressions for selecting and pinning the CSV import destination."""
+"""Browser regressions for selecting and pinning the Statement import destination."""
 
 from asyncio import Event, wait_for
 from os import getenv
@@ -43,7 +43,14 @@ async def import_browser():
             pytest.skip("Install Playwright Chromium to run the browser test")
         async with browser:
             page = await browser.new_page(service_workers="block")
-            state = {"hold": False, "single": False, "imports": []}
+            state = {
+                "hold": False,
+                "single": False,
+                "imports": [],
+                "paths": [],
+                "preview": PREVIEW,
+                "preview_status": 200,
+            }
             events = {
                 key: Event() for key in ("preview", "profile", "reply_preview", "reply_profile")
             }
@@ -72,7 +79,8 @@ async def _fixture_route(route, state, events):
     elif url.path == "/api/accounts":
         accounts = [{"id": 1, "name": "Other Cash"}] if profile == "other" else ACCOUNTS
         await route.fulfill(json=accounts[:1] if state["single"] else accounts)
-    elif url.path == "/api/transactions/import":
+    elif url.path in ("/api/transactions/import", "/api/transactions/import-ofx"):
+        state["paths"].append(url.path)
         query = parse_qs(url.query)
         dry_run = query.get("dry_run") == ["true"]
         state["imports"].append(
@@ -83,7 +91,10 @@ async def _fixture_route(route, state, events):
             if state["hold"]:
                 await events["reply_preview"].wait()
         await route.fulfill(
-            json=PREVIEW if dry_run else {"imported": 1, "skipped": 0, "message": "Imported 1 row."}
+            status=state["preview_status"] if dry_run else 200,
+            json=state["preview"]
+            if dry_run
+            else {"imported": 1, "skipped": 0, "message": "Imported 1 row."},
         )
     elif url.path.startswith("/api/"):
         await route.fulfill(json=FIXED_RESPONSES.get(url.path, []))
@@ -93,7 +104,7 @@ async def _fixture_route(route, state, events):
 
 async def _open_transactions(page):
     await page.get_by_role("link", name="Transactions").click()
-    picker = page.get_by_role("combobox", name="CSV import destination")
+    picker = page.get_by_role("combobox", name="Statement import destination")
     await picker.wait_for()
     return picker
 
@@ -101,7 +112,7 @@ async def _open_transactions(page):
 async def test_import_uses_same_profile_account_and_file_for_preview_and_commit(import_browser):
     page, expect, state, _ = import_browser
     picker = await _open_transactions(page)
-    button = page.get_by_role("button", name="Import CSV")
+    button = page.get_by_role("button", name="Import statement")
     status = page.locator("#import-status")
     await expect(picker).to_have_value("")
     await expect(button).to_be_disabled()
@@ -125,7 +136,7 @@ async def test_import_uses_same_profile_account_and_file_for_preview_and_commit(
     page.once("dialog", confirm)
     await file_input.set_input_files(FILE)
     await expect(status).to_contain_text("Destination: Savings")
-    assert 'Import to account "Savings"?' in shown[0]
+    assert 'Import CSV to account "Savings"?' in shown[0]
     assert [entry[:3] for entry in state["imports"]] == [
         ("2", "work", True),
         ("2", "work", False),
@@ -172,3 +183,67 @@ async def test_profile_change_while_preview_pending_never_commits(import_browser
 
     events["reply_profile"].set()
     await expect(picker.locator("option").last).to_have_text("Other Cash")
+
+
+async def test_qfx_import_pins_destination_and_displays_statement_currency(import_browser):
+    page, expect, state, _ = import_browser
+    ofx_bytes = b"<OFX>Synthetic USD statement</OFX>"
+    state["preview"] = {
+        "format": "ofx",
+        "total": 2,
+        "skipped": 1,
+        "preview": [{**PREVIEW["preview"][0], "currency": "USD"}],
+    }
+    picker = await _open_transactions(page)
+    await picker.select_option("2")
+
+    shown = []
+
+    async def confirm(dialog):
+        shown.append(dialog.message)
+        assert len(state["imports"]) == 1 and state["imports"][0][2]
+        await dialog.accept()
+
+    page.once("dialog", confirm)
+    await page.locator("#tx-import-file").set_input_files(
+        {"name": "statement.QFX", "mimeType": "application/octet-stream", "buffer": ofx_bytes}
+    )
+    await expect(page.locator("#import-status")).to_contain_text("Destination: Savings")
+    assert 'Import QFX to account "Savings"?' in shown[0]
+    assert "-12 USD" in shown[0]
+    assert "Already imported: 1." in shown[0]
+    assert state["paths"] == ["/api/transactions/import-ofx"] * 2
+    assert [entry[:3] for entry in state["imports"]] == [("2", "work", True), ("2", "work", False)]
+    assert all(
+        b'filename="statement.QFX"' in body and ofx_bytes in body for *_, body in state["imports"]
+    )
+
+
+async def test_unsupported_duplicate_and_rejected_statements_never_commit(import_browser):
+    page, expect, state, _ = import_browser
+    picker = await _open_transactions(page)
+    await picker.select_option("1")
+    file_input = page.locator("#tx-import-file")
+    status = page.locator("#import-status")
+    dialogs = []
+
+    async def unexpected_dialog(dialog):
+        dialogs.append(dialog.message)
+        await dialog.dismiss()
+
+    page.on("dialog", unexpected_dialog)
+    await file_input.set_input_files({**FILE, "name": "unsupported.txt"})
+    await expect(status).to_contain_text("Choose a CSV, OFX, or QFX statement")
+    assert not state["imports"]
+
+    state["preview"] = {"format": "ofx", "total": 2, "skipped": 2, "preview": []}
+    await file_input.set_input_files({**FILE, "name": "existing.ofx"})
+    await expect(status).to_contain_text("No new transactions to import. Already imported: 2.")
+    assert [entry[:3] for entry in state["imports"]] == [("1", "work", True)]
+
+    state["preview"] = {"detail": "This OFX/QFX file contains multiple accounts."}
+    state["preview_status"] = 422
+    await file_input.set_input_files({**FILE, "name": "multi.ofx"})
+    await expect(status).to_contain_text("multiple accounts")
+    assert [entry[:3] for entry in state["imports"]] == [("1", "work", True)] * 2
+    assert not dialogs
