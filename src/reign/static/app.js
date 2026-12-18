@@ -143,7 +143,7 @@ async function renderView(view) {
     else if (view === 'budgets') await renderBudgets(content);
     else if (view === 'categories') await renderCategories(content);
     else if (view === 'goals') await renderGoals(content);
-    else if (view === 'invest') await renderInvest(content);
+    else if (view === 'invest') await renderInvest(content, isCurrent);
     else if (view === 'forecast') await renderForecast(content);
     else if (view === 'calendar') await renderCalendar(content);
     else if (view === 'recurring') await renderRecurring(content);
@@ -1118,8 +1118,13 @@ async function deleteGoal(id) {
 }
 
 // ============== INVESTMENTS ==============
-async function renderInvest(container) {
-  const [holdings, accounts, alerts, alloc] = await Promise.all([apiGet('/api/holdings'), apiGet('/api/accounts'), apiGet('/api/holdings/alerts/list?unread_only=true').catch(() => []), apiGet('/api/holdings/allocation').catch(() => ({total: 0, slices: []}))]);
+const DIVIDEND_CURRENCIES = ['IDR', 'USD', 'AUD', 'EUR', 'SGD', 'JPY', 'GBP'];
+
+async function renderInvest(container, isCurrent) {
+  const profile = activeProfile;
+  const profileVersion = profileChangeVersion;
+  const [holdings, accounts, alerts, alloc] = await Promise.all([apiGet('/api/holdings', { cache: 'no-store' }), apiGet('/api/accounts'), apiGet('/api/holdings/alerts/list?unread_only=true').catch(() => []), apiGet('/api/holdings/allocation').catch(() => ({total: 0, slices: []}))]);
+  if (!isCurrent() || profile !== activeProfile || profileVersion !== profileChangeVersion) return;
   const total = holdings.reduce((a, h) => a + Number(h.value), 0);
   const pnl = holdings.reduce((a, h) => a + Number(h.pnl), 0);
   syncAppBadge(alerts.length);
@@ -1186,15 +1191,134 @@ async function renderInvest(container) {
               <td class="px-4 py-3 text-right font-medium ${Number(h.pnl) >= 0 ? 'text-emerald-600' : 'text-rose-600'}">${formatMoney(h.pnl, h.currency)}</td>
               <td class="px-4 py-3 text-right flex items-center justify-end gap-2">
           <button onclick="refreshHolding(${h.id})" class="text-gray-400 hover:text-emerald-600" title="Refresh price">&#8635;</button>
+          <button type="button" onclick="toggleHoldingIncome(this)" aria-expanded="false" aria-controls="holding-income-${h.id}" aria-label="Dividend receipts for ${escapeHtml(h.symbol)}" class="text-sm text-blue-700 dark:text-blue-300 hover:underline">Dividends</button>
           <button onclick="deleteHolding(${h.id})" class="text-gray-400 hover:text-rose-600">Delete</button>
         </td>
-            </tr>`).join('')}
+            </tr>
+            ${holdingIncomePanel(h, profile, profileVersion)}`).join('')}
         </tbody>
       </table>
     </div>
   `;
   loadSparklines();
   drawAllocChart(alloc);
+}
+
+function holdingIncomePanel(holding, profile, profileVersion) {
+  return `
+    <tr id="holding-income-${holding.id}" hidden data-holding-id="${holding.id}" data-profile="${escapeHtml(profile)}" data-profile-version="${profileVersion}">
+      <td colspan="8" class="px-4 py-4 bg-gray-50 dark:bg-gray-900/40 border-b dark:border-gray-700">
+        <section aria-labelledby="holding-income-title-${holding.id}">
+          <h4 id="holding-income-title-${holding.id}" class="text-sm font-semibold dark:text-gray-200">Paid dividends for ${escapeHtml(holding.symbol)}</h4>
+          <p class="mt-1 text-sm text-gray-600 dark:text-gray-400">Recorded in the original currency. Does not change cash balances or unrealized profit/loss.</p>
+          <div data-income-history aria-live="polite" class="my-3 text-sm dark:text-gray-200"></div>
+          <button type="button" data-income-retry hidden onclick="loadHoldingIncome(this.closest('tr'))" class="mb-3 text-sm text-blue-700 dark:text-blue-300 hover:underline">Retry history</button>
+          <form onsubmit="saveHoldingIncome(event)" class="flex flex-wrap items-end gap-3">
+            <label class="flex flex-col gap-1 text-sm dark:text-gray-200">Paid date
+              <input name="paid_on" type="date" required class="border dark:border-gray-600 dark:bg-gray-700 rounded-lg px-2 py-1.5">
+            </label>
+            <label class="flex flex-col gap-1 text-sm dark:text-gray-200">Amount
+              <input name="amount" type="text" inputmode="decimal" pattern="[0-9]{1,16}([.][0-9]{1,8})?" maxlength="25" title="Use a positive decimal with up to eight decimal places, for example 12.50" placeholder="12.50" required class="w-40 border dark:border-gray-600 dark:bg-gray-700 rounded-lg px-2 py-1.5">
+            </label>
+            <label class="flex flex-col gap-1 text-sm dark:text-gray-200">Currency
+              <select name="currency" required class="border dark:border-gray-600 dark:bg-gray-700 rounded-lg px-2 py-1.5">
+                <option value="">Choose currency</option>
+                ${DIVIDEND_CURRENCIES.map(code => `<option value="${code}" ${code === holding.currency ? 'selected' : ''}>${code}</option>`).join('')}
+              </select>
+            </label>
+            <button type="submit" class="px-3 py-2 bg-blue-700 text-white rounded-lg disabled:opacity-50">Record dividend</button>
+          </form>
+          <p data-income-status role="status" class="mt-2 text-sm text-gray-600 dark:text-gray-300"></p>
+        </section>
+      </td>
+    </tr>`;
+}
+
+function currentIncomePanel(panel) {
+  return panel?.isConnected && currentView === 'invest' &&
+    panel.dataset.profile === activeProfile &&
+    panel.dataset.profileVersion === String(profileChangeVersion);
+}
+
+function incomeUrl(panel) {
+  return `/api/holdings/${encodeURIComponent(panel.dataset.holdingId)}/income`;
+}
+
+function toggleHoldingIncome(button) {
+  const panel = document.getElementById(button.getAttribute('aria-controls'));
+  if (!currentIncomePanel(panel)) return;
+  panel.hidden = !panel.hidden;
+  button.setAttribute('aria-expanded', String(!panel.hidden));
+  if (!panel.hidden) loadHoldingIncome(panel);
+}
+
+async function loadHoldingIncome(panel) {
+  if (!currentIncomePanel(panel)) return;
+  const history = panel.querySelector('[data-income-history]');
+  const retry = panel.querySelector('[data-income-retry]');
+  const version = String(Number(panel.dataset.incomeRequest || 0) + 1);
+  panel.dataset.incomeRequest = version;
+  const stillCurrent = () => currentIncomePanel(panel) && panel.dataset.incomeRequest === version;
+  retry.hidden = true;
+  history.textContent = 'Loading dividends…';
+  try {
+    const { receipts, totals_by_currency: totals } = await apiGet(incomeUrl(panel), { cache: 'no-store' });
+    if (!stillCurrent()) return;
+    if (!receipts.length) {
+      history.textContent = 'No dividends recorded for this holding yet.';
+      return;
+    }
+    history.innerHTML = `
+      <p class="mb-2 font-medium">Total recorded by currency: ${Object.entries(totals).map(([code, amount]) => `${escapeHtml(code)} ${escapeHtml(amount)}`).join(' · ')}</p>
+      <ul class="space-y-1" aria-label="Dividend receipts">
+        ${receipts.map(receipt => `<li><time datetime="${escapeHtml(receipt.paid_on)}">${escapeHtml(receipt.paid_on)}</time> · ${escapeHtml(receipt.currency)} ${escapeHtml(receipt.amount)}</li>`).join('')}
+      </ul>`;
+  } catch {
+    if (!stillCurrent()) return;
+    history.textContent = 'Could not load dividend history.';
+    retry.hidden = false;
+  }
+}
+
+async function saveHoldingIncome(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const panel = form.closest('tr');
+  const button = form.querySelector('button[type="submit"]');
+  if (!currentIncomePanel(panel) || button.disabled || !form.reportValidity()) return;
+  const status = panel.querySelector('[data-income-status]');
+  const payload = Object.fromEntries(new FormData(form));
+  if (!/[1-9]/.test(payload.amount)) {
+    status.textContent = 'Enter an amount greater than zero.';
+    return;
+  }
+  button.disabled = true;
+  status.textContent = 'Saving dividend…';
+  try {
+    const response = await apiFetch(incomeUrl(panel), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Reign-Profile': panel.dataset.profile },
+      body: JSON.stringify(payload),
+    });
+    if (!currentIncomePanel(panel)) return;
+    if (!response.ok) {
+      const error = await response.json().catch(() => ({}));
+      if (!currentIncomePanel(panel)) return;
+      status.textContent = typeof error.detail === 'string'
+        ? `Could not save dividend: ${error.detail}`
+        : 'Could not save dividend. Check the paid date, amount, and currency.';
+      return;
+    }
+    form.reset();
+    status.textContent = 'Dividend recorded.';
+    await loadHoldingIncome(panel);
+  } catch {
+    if (currentIncomePanel(panel)) {
+      status.textContent = 'Could not confirm the dividend was saved. Check history before retrying.';
+    }
+  } finally {
+    if (panel.isConnected) button.disabled = false;
+  }
 }
 
 function urlBase64ToUint8Array(base64String) {
