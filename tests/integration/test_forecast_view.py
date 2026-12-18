@@ -88,6 +88,19 @@ async def forecast_page():
             yield page, playwright.expect, state, fetching_idr, release_idr, methods, page_errors
 
 
+def _projection_for_mode(account_id, mode):
+    projection = _projection(account_id, empty=mode == "no-days")
+    if mode == "balance-highlights":
+        closing = (
+            ("9007199254740993.01", "9007199254740993.00")
+            if account_id == 1
+            else ("-0.00", "-0.01", "0.00", "-100.53")
+        )
+        for index, day in enumerate(projection["days"]):
+            day["closing_balance"] = closing[min(index, len(closing) - 1)]
+    return projection
+
+
 async def _fixture_api(route, path, state, fetching_idr, release_idr):
     if path == "/api/accounts":
         if state["mode"] == "account-error":
@@ -104,16 +117,7 @@ async def _fixture_api(route, path, state, fetching_idr, release_idr):
         if state["mode"] == "forecast-error":
             await route.fulfill(status=500)
         else:
-            projection = _projection(account_id, empty=state["mode"] == "no-days")
-            if state["mode"] == "balance-highlights":
-                closing = (
-                    ("9007199254740993.01", "9007199254740993.00")
-                    if account_id == 1
-                    else ("-0.00", "-0.01", "0.00", "-100.53")
-                )
-                for index, day in enumerate(projection["days"]):
-                    day["closing_balance"] = closing[min(index, len(closing) - 1)]
-            await route.fulfill(json=projection)
+            await route.fulfill(json=_projection_for_mode(account_id, state["mode"]))
     elif path == "/api/dashboard/summary":
         await route.fulfill(json={"month_income": 0, "month_expense": 0, "month_net": 0})
     elif path == "/api/reports/sankey":
