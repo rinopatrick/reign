@@ -351,7 +351,7 @@ async function renderTransactions(container) {
           <div class="flex gap-2 flex-wrap">
             <button onclick="openTxModal()" class="text-sm px-3 py-2 bg-slate-900 text-white rounded-lg hover:bg-slate-800 font-medium">+ Add</button>
             <button onclick="openTransferModal()" class="text-sm px-3 py-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-500 font-medium">Transfer</button>
-            <select id="tx-account-filter" class="text-sm border dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200 rounded-lg px-3 py-2" onchange="updateCsvImportControls(this.value); applyTxFilters()">
+            <select id="tx-account-filter" class="text-sm border dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200 rounded-lg px-3 py-2" onchange="updateStatementImportControls(this.value); applyTxFilters()">
               <option value="">All accounts</option>
               ${accounts.map(a => `<option value="${a.id}">${escapeHtml(a.name)}</option>`).join('')}
             </select>
@@ -370,15 +370,15 @@ async function renderTransactions(container) {
             </label>
           </div>
         </div>
-        <div aria-label="CSV import" role="group" class="flex flex-wrap items-center gap-2">
-          <label for="tx-import-account" class="text-sm font-medium dark:text-gray-200">CSV import destination</label>
-          <select id="tx-import-account" class="max-w-full text-sm border dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200 rounded-lg px-3 py-2" onchange="updateCsvImportControls()">
+        <div aria-label="Statement import" role="group" class="flex flex-wrap items-center gap-2">
+          <label for="tx-import-account" class="text-sm font-medium dark:text-gray-200">Statement import destination</label>
+          <select id="tx-import-account" class="max-w-full text-sm border dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200 rounded-lg px-3 py-2" onchange="updateStatementImportControls()">
             <option value="" ${accounts.length === 1 ? '' : 'selected'}>Choose an account</option>
             ${accounts.map(a => `<option value="${a.id}" ${accounts.length === 1 ? 'selected' : ''}>${escapeHtml(a.name)}</option>`).join('')}
           </select>
-          <button id="tx-import-button" type="button" onclick="document.getElementById('tx-import-file').click()" class="px-3 py-2 bg-blue-600 text-white text-sm font-medium rounded-lg hover:bg-blue-500 disabled:opacity-50" ${accounts.length === 1 ? '' : 'disabled'}>Import CSV</button>
-          <input id="tx-import-file" type="file" accept=".csv" class="hidden" onchange="importCSV(this)">
-          <p id="import-status" role="status" class="text-sm text-gray-600 dark:text-gray-300">${accounts.length === 0 ? 'Create an account to import a CSV.' : ''}</p>
+          <button id="tx-import-button" type="button" onclick="document.getElementById('tx-import-file').click()" class="px-3 py-2 bg-blue-600 text-white text-sm font-medium rounded-lg hover:bg-blue-500 disabled:opacity-50" ${accounts.length === 1 ? '' : 'disabled'}>Import statement</button>
+          <input id="tx-import-file" type="file" accept=".csv,.ofx,.qfx" class="hidden" onchange="importStatement(this)">
+          <p id="import-status" role="status" class="text-sm text-gray-600 dark:text-gray-300">${accounts.length === 0 ? 'Create an account to import a statement.' : ''}</p>
         </div>
         <div class="flex gap-2">
           <input id="tx-search" type="text" placeholder="Search transactions..." class="flex-1 text-sm border dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200 rounded-lg px-3 py-2" oninput="applyTxFilters()">
@@ -1923,7 +1923,7 @@ async function deleteRecurring(id) {
 }
 
 // ============== IMPORT / EXPORT ==============
-function updateCsvImportControls(filteredAccountId) {
+function updateStatementImportControls(filteredAccountId) {
   const picker = document.getElementById('tx-import-account');
   const button = document.getElementById('tx-import-button');
   if (filteredAccountId !== undefined && !picker.disabled) {
@@ -1932,7 +1932,7 @@ function updateCsvImportControls(filteredAccountId) {
   button.disabled = picker.disabled || !picker.value;
 }
 
-async function importCSV(input) {
+async function importStatement(input) {
   const file = input.files[0];
   input.value = '';
   if (!file || input.disabled) return;
@@ -1945,6 +1945,14 @@ async function importCSV(input) {
     return;
   }
 
+  const kind = file.name.toLowerCase().match(/\.(csv|ofx|qfx)$/)?.[1];
+  if (!kind) {
+    status.textContent = 'Choose a CSV, OFX, or QFX statement.';
+    return;
+  }
+  const formatName = kind.toUpperCase();
+  const isOfx = kind !== 'csv';
+  const endpoint = isOfx ? '/api/transactions/import-ofx' : '/api/transactions/import';
   const accountName = picker.selectedOptions[0].text;
   const profile = activeProfile;
   const version = profileChangeVersion;
@@ -1954,7 +1962,7 @@ async function importCSV(input) {
     form.append('file', file);
     const params = new URLSearchParams({ account_id: accountId });
     if (dryRun) params.set('dry_run', 'true');
-    return apiFetch(`/api/transactions/import?${params}`, {
+    return apiFetch(`${endpoint}?${params}`, {
       method: 'POST',
       headers: { 'X-Reign-Profile': profile },
       body: form,
@@ -1964,20 +1972,26 @@ async function importCSV(input) {
   let submitted = false;
   input.disabled = true;
   picker.disabled = true;
-  updateCsvImportControls();
-  status.textContent = `Previewing CSV for "${accountName}"…`;
+  updateStatementImportControls();
+  status.textContent = `Previewing ${formatName} for "${accountName}"…`;
   try {
     const previewResponse = await submit(true);
     const preview = await previewResponse.json();
     if (!isCurrent()) return;
     if (!previewResponse.ok) {
-      status.textContent = 'Could not preview CSV: ' + (preview.detail || 'Import failed');
+      status.textContent = `Could not preview ${formatName}: ${preview.detail || 'Import failed'}`;
       return;
     }
-    const rows = (preview.preview || []).map(row =>
-      `${row.date} | ${row.description} | ${row.amount} | ${row.category || 'Uncategorized'}`
+    const duplicates = isOfx && preview.skipped ? ` Already imported: ${preview.skipped}.` : '';
+    const previewRows = preview.preview || [];
+    if (previewRows.length === 0) {
+      status.textContent = `No new transactions to import.${duplicates}`;
+      return;
+    }
+    const rows = previewRows.map(row =>
+      `${row.date} | ${row.description} | ${row.amount}${row.currency ? ` ${row.currency}` : ''} | ${row.category || 'Uncategorized'}`
     ).join('\n');
-    const confirmed = confirm(`Import to account "${accountName}"?\n\nDetected ${preview.total} transactions (${preview.format} format).\n\nFirst 10 new rows:\n${rows || 'No new rows in the preview.'}`);
+    const confirmed = confirm(`Import ${formatName} to account "${accountName}"?\n\nDetected ${preview.total} transactions (${preview.format} format).${duplicates}\n\nFirst 10 new rows:\n${rows}`);
     if (!isCurrent()) return;
     if (!confirmed) {
       status.textContent = 'Import canceled. No transactions added.';
@@ -2001,12 +2015,12 @@ async function importCSV(input) {
       if (isCurrent()) status.textContent += ' Refresh Transactions to see the imported rows.';
     }
   } catch {
-    if (isCurrent()) status.textContent = 'Could not complete the CSV request. Check Transactions before retrying.';
+    if (isCurrent()) status.textContent = `Could not complete the ${formatName} request. Check Transactions before retrying.`;
   } finally {
     if (input.isConnected) {
       input.disabled = false;
       picker.disabled = false;
-      updateCsvImportControls();
+      updateStatementImportControls();
       if (!isCurrent()) {
         status.textContent = submitted
           ? `Import was sent to "${accountName}". Check Transactions before retrying.`
