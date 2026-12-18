@@ -175,6 +175,7 @@ reign/
 - **Manual backup:** Click "Backup Data" in the sidebar → downloads `reign_backup_YYYY-MM-DD.json`
 - **Scheduled backup:** Go to **Settings → Scheduled Backups** → enable auto-backup (daily / weekly / monthly). Backups are saved to the `backups/` folder automatically.
 - **Restore:** Click "Restore Data" → select JSON backup file
+- **Investment backup (v3):** Includes holdings, price history, and price alerts, but not device push subscriptions. Restore it with a v3-compatible Reign release. Older backups lack investment data; restore those into a profile without holdings.
 - **Migrate:** The app auto-creates tables on first run. For schema upgrades, run:
   ```bash
   uv run python migrate.py

@@ -44,6 +44,11 @@ from reign.domain.models import (
     TransactionSplit,
 )
 from reign.exceptions import ProfileError
+from reign.services.investment_backup import (
+    BACKUP_VERSION,
+    collect_investments,
+    load_investment_bundle,
+)
 from reign.services.market import fetch_price
 from reign.services.notify import notify_email, notify_webhook, send_push_alerts
 from reign.services.restore import restore_counts, run_restore, validate_backup_shape
@@ -144,7 +149,8 @@ async def _collect_backup_data(session) -> dict:
     result = await session.execute(select(TransactionSplit))
     splits = result.scalars().all()
     return {
-        "version": 2,
+        "version": BACKUP_VERSION,
+        **await collect_investments(session),
         "accounts": [
             {
                 "id": a.id,
@@ -416,10 +422,10 @@ async def export_backup(request: Request):
     )
 
 
-async def _guard_legacy_restore(session: AsyncSession) -> None:
+async def _guard_legacy_restore(session: AsyncSession, *, full_investments: bool = False) -> None:
     """Reserve the restore transaction before checking for holdings that would be stranded."""
     await session.execute(text("BEGIN IMMEDIATE"))
-    if await session.scalar(select(Holding.id).limit(1)) is not None:
+    if not full_investments and await session.scalar(select(Holding.id).limit(1)) is not None:
         raise HTTPException(
             status_code=409,
             detail=(
@@ -448,17 +454,20 @@ async def import_backup(request: Request, file: UploadFile = File(...), *, dry_r
     except json.JSONDecodeError as e:
         raise HTTPException(status_code=422, detail="Invalid JSON") from e
     data = validate_backup_shape(raw)
+    investments = load_investment_bundle(data)
     counts = restore_counts(data)
+    if investments is not None:
+        counts["holdings"] = len(investments.holdings)
     if dry_run:
         return {"message": "Dry run OK", "would_restore": counts}
 
     profile = _req_profile(request)
     async with _session_for_request(request) as session:
         try:
-            await _guard_legacy_restore(session)
+            await _guard_legacy_restore(session, full_investments=investments is not None)
             backups_dir = _backups_dir(profile)
             snapshot_path = await _snapshot_current(session, backups_dir)
-            await run_restore(session, data)
+            await run_restore(session, data, investments=investments)
             await session.commit()
         except HTTPException:
             await session.rollback()
@@ -475,6 +484,7 @@ async def import_backup(request: Request, file: UploadFile = File(...), *, dry_r
         "categories": counts["categories"],
         "transactions": counts["transactions"],
         "snapshot": snapshot_path,
+        **({"holdings": counts["holdings"]} if investments is not None else {}),
     }
 
 
@@ -536,13 +546,14 @@ async def import_profile(payload: ProfileTransferIn, request: Request):
     await init_db(target)
     async with _session_for_request(request) as session:
         data = await _collect_backup_data(session)
+    investments = load_investment_bundle(data)
     factory = get_session_factory(target)
     async with factory() as ts:
         try:
             await _guard_legacy_restore(ts)
             backups_dir = _backups_dir(target)
             snapshot_path = await _snapshot_current(ts, backups_dir)
-            await run_restore(ts, data)
+            await run_restore(ts, data, investments=investments)
             await ts.commit()
         except HTTPException:
             await ts.rollback()
