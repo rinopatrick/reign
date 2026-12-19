@@ -224,6 +224,11 @@ class CSVImportResponse(BaseModel):
     preview: list[dict] | None = None
     format: str | None = None
     total: int | None = None
+    review_revision: str | None = None
+    review_count: int | None = None
+    review_bulk_only: bool | None = None
+    review_totals: dict[str, str] | None = None
+    excluded: int | None = None
 
 
 class ReconcileMatch(BaseModel):
