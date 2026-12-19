@@ -17,14 +17,21 @@ FIXED_RESPONSES = {
 CSV_BYTES = b"date,description,amount\n2026-12-18,Synthetic purchase,-12\n"
 FILE = {"name": "synthetic.csv", "mimeType": "text/csv", "buffer": CSV_BYTES}
 ACCOUNTS = [{"id": 1, "name": "Cash"}, {"id": 2, "name": "Savings"}]
+REVISION = "a" * 64
 PREVIEW = {
     "total": 1,
+    "review_revision": REVISION,
+    "review_count": 1,
+    "review_bulk_only": False,
+    "review_totals": {"IDR": "-12.00"},
     "format": "generic",
     "preview": [
         {
             "date": "2026-12-18",
             "description": "Synthetic purchase",
-            "amount": "-12",
+            "amount": "-12.00",
+            "currency": "IDR",
+            "row_index": 0,
             "category": None,
         }
     ],
@@ -83,6 +90,7 @@ async def _fixture_route(route, state, events):
         state["paths"].append(url.path)
         query = parse_qs(url.query)
         dry_run = query.get("dry_run") == ["true"]
+        assert query["review"] == ["true"]
         state["imports"].append(
             (query["account_id"][0], profile, dry_run, request.post_data_buffer)
         )
@@ -126,17 +134,13 @@ async def test_import_uses_same_profile_account_and_file_for_preview_and_commit(
     await expect(picker).to_have_value("1")
     await picker.select_option("2")
 
-    shown = []
-
-    async def confirm(dialog):
-        shown.append(dialog.message)
-        assert len(state["imports"]) == 1 and state["imports"][0][2]
-        await dialog.accept()
-
-    page.once("dialog", confirm)
     await file_input.set_input_files(FILE)
+    review = page.get_by_role("region", name="Review CSV statement for Savings")
+    await expect(review).to_be_visible()
+    assert len(state["imports"]) == 1 and state["imports"][0][2]
+    await review.get_by_role("button", name="Import selected rows").click()
     await expect(status).to_contain_text("Destination: Savings")
-    assert 'Import CSV to account "Savings"?' in shown[0]
+    assert REVISION.encode() in state["imports"][-1][3]
     assert [entry[:3] for entry in state["imports"]] == [
         ("2", "work", True),
         ("2", "work", False),
@@ -152,8 +156,8 @@ async def test_cancel_leaves_ledger_unmodified_and_single_account_defaults(impor
     picker = await _open_transactions(page)
     await expect(picker).to_have_value("1")
 
-    page.once("dialog", lambda dialog: dialog.dismiss())
     await page.locator("#tx-import-file").set_input_files(FILE)
+    await page.get_by_role("button", name="Cancel review").click()
     await expect(page.locator("#import-status")).to_contain_text("No transactions added")
     assert [entry[:3] for entry in state["imports"]] == [("1", "work", True)]
 
@@ -189,29 +193,26 @@ async def test_qfx_import_pins_destination_and_displays_statement_currency(impor
     page, expect, state, _ = import_browser
     ofx_bytes = b"<OFX>Synthetic USD statement</OFX>"
     state["preview"] = {
+        **PREVIEW,
         "format": "ofx",
         "total": 2,
         "skipped": 1,
+        "review_totals": {"USD": "-12.00"},
         "preview": [{**PREVIEW["preview"][0], "currency": "USD"}],
     }
     picker = await _open_transactions(page)
     await picker.select_option("2")
 
-    shown = []
-
-    async def confirm(dialog):
-        shown.append(dialog.message)
-        assert len(state["imports"]) == 1 and state["imports"][0][2]
-        await dialog.accept()
-
-    page.once("dialog", confirm)
     await page.locator("#tx-import-file").set_input_files(
         {"name": "statement.QFX", "mimeType": "application/octet-stream", "buffer": ofx_bytes}
     )
+    review = page.get_by_role("region", name="Review QFX statement for Savings")
+    await expect(review).to_be_visible()
+    assert len(state["imports"]) == 1 and state["imports"][0][2]
+    await expect(review.get_by_role("status")).to_contain_text("USD -12.00")
+    await expect(review.get_by_role("status")).to_contain_text("1 already imported")
+    await review.get_by_role("button", name="Import selected rows").click()
     await expect(page.locator("#import-status")).to_contain_text("Destination: Savings")
-    assert 'Import QFX to account "Savings"?' in shown[0]
-    assert "-12 USD" in shown[0]
-    assert "Already imported: 1." in shown[0]
     assert state["paths"] == ["/api/transactions/import-ofx"] * 2
     assert [entry[:3] for entry in state["imports"]] == [("2", "work", True), ("2", "work", False)]
     assert all(
@@ -236,7 +237,14 @@ async def test_unsupported_duplicate_and_rejected_statements_never_commit(import
     await expect(status).to_contain_text("Choose a CSV, OFX, or QFX statement")
     assert not state["imports"]
 
-    state["preview"] = {"format": "ofx", "total": 2, "skipped": 2, "preview": []}
+    state["preview"] = {
+        **PREVIEW,
+        "format": "ofx",
+        "total": 2,
+        "skipped": 2,
+        "preview": [],
+        "review_count": 0,
+    }
     await file_input.set_input_files({**FILE, "name": "existing.ofx"})
     await expect(status).to_contain_text("No new transactions to import. Already imported: 2.")
     assert [entry[:3] for entry in state["imports"]] == [("1", "work", True)]
@@ -247,3 +255,70 @@ async def test_unsupported_duplicate_and_rejected_statements_never_commit(import
     await expect(status).to_contain_text("multiple accounts")
     assert [entry[:3] for entry in state["imports"]] == [("1", "work", True)] * 2
     assert not dialogs
+
+
+async def test_review_excluding_rows_updates_native_currency_totals_and_submits_selection(
+    import_browser,
+):
+    page, expect, state, _ = import_browser
+    state["preview"] = {
+        **PREVIEW,
+        "total": 2,
+        "review_count": 2,
+        "preview": [
+            PREVIEW["preview"][0],
+            {
+                **PREVIEW["preview"][0],
+                "row_index": 1,
+                "description": "Synthetic refund",
+                "amount": "2.50",
+                "currency": "USD",
+            },
+        ],
+    }
+    picker = await _open_transactions(page)
+    await picker.select_option("1")
+    await page.locator("#tx-import-file").set_input_files(FILE)
+    review = page.get_by_role("region", name="Review CSV statement for Cash")
+    summary = review.get_by_role("status")
+    keep_purchase = review.get_by_role("checkbox", name="Include Synthetic purchase")
+    keep_refund = review.get_by_role("checkbox", name="Include Synthetic refund")
+    save = review.get_by_role("button", name="Import selected rows")
+    await expect(summary).to_contain_text("2 of 2 rows selected")
+    await expect(summary).to_contain_text("IDR -12.00")
+    await expect(summary).to_contain_text("USD 2.50")
+    await keep_refund.uncheck()
+    await keep_purchase.uncheck()
+    await expect(save).to_be_disabled()
+    assert len(state["imports"]) == 1
+    await keep_purchase.check()
+    await expect(summary).to_contain_text("1 of 2 rows selected")
+    await expect(summary).not_to_contain_text("USD")
+    await save.click()
+    await expect(page.locator("#import-status")).to_contain_text("Destination: Cash")
+    assert [request[:3] for request in state["imports"]] == [
+        ("1", "work", True),
+        ("1", "work", False),
+    ]
+    payload = state["imports"][-1][3]
+    assert b'name="review_revision"' in payload and REVISION.encode() in payload
+    assert b'name="exclude_rows"' in payload and b"[1]" in payload
+
+
+async def test_bulk_review_labels_limited_sample_and_explicitly_confirms_all_rows(import_browser):
+    page, expect, state, _ = import_browser
+    state["preview"] = {**PREVIEW, "review_bulk_only": True, "review_count": 201, "total": 201}
+    picker = await _open_transactions(page)
+    await picker.select_option("2")
+    shown = []
+
+    async def confirm(dialog):
+        shown.append(dialog.message)
+        assert len(state["imports"]) == 1
+        await dialog.accept()
+
+    page.once("dialog", confirm)
+    await page.locator("#tx-import-file").set_input_files(FILE)
+    await expect(page.locator("#import-status")).to_contain_text("Destination: Savings")
+    assert "201 new transactions" in shown[0] and "All new rows will be imported" in shown[0]
+    assert b'name="review_revision"' in state["imports"][-1][3]
