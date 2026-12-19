@@ -86,7 +86,7 @@ async def _route_fixture(route, state, events):
         await route.fulfill(json={"slug": "other"})
     elif path == "/api/holdings":
         name = "OTHER" if profile == "other" else "ALPHA"
-        await route.fulfill(json=[_holding(1, name), _holding(2, "BETA")])
+        await route.fulfill(json=state.get("holdings", [_holding(1, name), _holding(2, "BETA")]))
     elif path.endswith("/income"):
         await _income_fixture(route, state, events, profile, path)
     elif path.startswith("/api/"):
@@ -208,3 +208,26 @@ async def test_dividend_panel_drops_stale_history_and_blocks_save_during_profile
     await page.get_by_role("button", name="Dividend receipts for OTHER").click()
     other = page.get_by_role("region", name="Paid dividends for OTHER")
     await expect(other.get_by_text("No dividends recorded", exact=False)).to_be_visible()
+
+
+async def test_portfolio_summary_keeps_mixed_currencies_separate(dividend_browser):
+    page, expect, state, _ = dividend_browser
+    local = _holding(3, "LOCAL")
+    local.update(currency="IDR", value="10000", pnl="-100")
+    state["holdings"] = [_holding(1, "ALPHA"), local]
+    await page.evaluate("renderView('invest')")
+    summary = page.get_by_text("Portfolio Value", exact=True).locator("..")
+    pnl = page.get_by_text("Unrealized P/L", exact=True).locator("..")
+    await expect(summary.get_by_text("Rp 10.000", exact=True)).to_be_visible()
+    await expect(summary.get_by_text("USD 8.00", exact=True)).to_be_visible()
+    await expect(summary.get_by_text("without conversion", exact=False)).to_be_visible()
+    await expect(pnl.get_by_text("\u2212Rp 100", exact=True)).to_be_visible()
+    await expect(pnl.get_by_text("+USD 2.00", exact=True)).to_be_visible()
+    await expect(page.locator("#allocChart")).to_have_count(0)
+    await expect(summary.get_by_text("Rp 10.008", exact=True)).to_have_count(0)
+
+    state["holdings"] = [_holding(1, "ALPHA")]
+    await page.evaluate("renderView('invest')")
+    await expect(page.locator("#allocChart")).to_have_count(1)
+    await expect(summary.get_by_text("USD 8.00", exact=True)).to_be_visible()
+    await expect(summary.get_by_text("without conversion", exact=False)).to_have_count(0)
