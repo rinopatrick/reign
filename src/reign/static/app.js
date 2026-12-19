@@ -380,6 +380,7 @@ async function renderTransactions(container) {
           <input id="tx-import-file" type="file" accept=".csv,.ofx,.qfx" class="hidden" onchange="importStatement(this)">
           <p id="import-status" role="status" class="text-sm text-gray-600 dark:text-gray-300">${accounts.length === 0 ? 'Create an account to import a statement.' : ''}</p>
         </div>
+        <section id="tx-import-review" aria-labelledby="tx-review-title" hidden class="max-w-full space-y-1 rounded-lg border p-3 text-sm dark:border-gray-600 dark:text-gray-200"></section>
         <div class="flex gap-2">
           <input id="tx-search" type="text" placeholder="Search transactions..." class="flex-1 text-sm border dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200 rounded-lg px-3 py-2" oninput="applyTxFilters()">
           <input id="tx-start-date" type="date" class="text-sm border dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200 rounded-lg px-3 py-2" onchange="applyTxFilters()">
@@ -2084,6 +2085,67 @@ function updateStatementImportControls(filteredAccountId) {
   button.disabled = picker.disabled || !picker.value;
 }
 
+function formatStatementMinor(minor) {
+  const sign = minor < 0n ? '-' : '';
+  const digits = String(minor < 0n ? -minor : minor).padStart(3, '0');
+  return `${sign}${digits.slice(0, -2)}.${digits.slice(-2)}`;
+}
+
+function reviewStatementRows(panel, preview, formatName, accountName) {
+  const rows = preview.preview;
+  if (rows.length !== preview.review_count || rows.some((row, i) =>
+    row.row_index !== i || !/^-?\d+\.\d{2}$/.test(row.amount) || !/^[A-Z]{3}$/.test(row.currency))) {
+    throw new Error('Invalid statement review');
+  }
+  panel.innerHTML = `
+    <h4 class="font-semibold" id="tx-review-title">Review ${formatName} statement for ${escapeHtml(accountName)}</h4>
+    <p class="mt-1">Uncheck rows you do not want to import. Nothing has been added yet.</p>
+    <p data-review-summary role="status" class="mt-2 font-medium"></p>
+    <div class="mt-2 max-h-[22rem] overflow-auto">
+      <ul class="space-y-2">${rows.map(row => `
+        <li><label class="flex items-start gap-2"><input type="checkbox" checked aria-label="Include ${escapeHtml(row.description)}">
+          <span>${escapeHtml(row.date)} · ${escapeHtml(row.description)} · ${escapeHtml(row.currency)} ${escapeHtml(row.amount)} · ${escapeHtml(row.category || 'Uncategorized')}</span>
+        </label></li>`).join('')}</ul>
+    </div>
+    <div class="mt-3 flex flex-wrap gap-2">
+      <button type="button" data-review-save class="px-3 py-2 bg-blue-700 text-white rounded-lg disabled:opacity-50">Import selected rows</button>
+      <button type="button" data-review-cancel class="px-3 py-2 border rounded-lg">Cancel review</button>
+    </div>`;
+  panel.hidden = false;
+  const summary = panel.querySelector('[data-review-summary]');
+  const save = panel.querySelector('[data-review-save]');
+  const cancel = panel.querySelector('[data-review-cancel]');
+  const inputs = [...panel.querySelectorAll('input')];
+  function update() {
+    let included = 0;
+    const totals = new Map();
+    rows.forEach((row, i) => {
+      if (!inputs[i].checked) return;
+      included++;
+      const minor = BigInt(row.amount.replace('.', ''));
+      totals.set(row.currency, (totals.get(row.currency) || 0n) + minor);
+    });
+    const totalsText = [...totals.entries()].sort().map(([code, minor]) => `${code} ${formatStatementMinor(minor)}`).join(' · ');
+    const skipped = preview.skipped ? ` · ${preview.skipped} already imported` : '';
+    summary.textContent = `${included} of ${rows.length} rows selected${skipped}${totalsText ? ` · Net: ${totalsText}` : ''}`;
+    save.disabled = included === 0;
+  }
+  update();
+  panel.addEventListener('change', update);
+  inputs[0].focus();
+  if (typeof panel.scrollIntoView === 'function') panel.scrollIntoView({ block: 'nearest' });
+  return new Promise(resolve => {
+    const end = excluded => {
+      panel.removeEventListener('change', update);
+      panel.hidden = true;
+      panel.replaceChildren();
+      resolve(excluded);
+    };
+    save.addEventListener('click', () => end(inputs.flatMap((input, i) => input.checked ? [] : [i])), { once: true });
+    cancel.addEventListener('click', () => end(null), { once: true });
+  });
+}
+
 async function importStatement(input) {
   const file = input.files[0];
   input.value = '';
@@ -2109,11 +2171,16 @@ async function importStatement(input) {
   const profile = activeProfile;
   const version = profileChangeVersion;
   const isCurrent = () => input.isConnected && activeProfile === profile && version === profileChangeVersion;
-  const submit = dryRun => {
+  const submit = (dryRun, reviewRevision, excluded) => {
     const form = new FormData();
     form.append('file', file);
-    const params = new URLSearchParams({ account_id: accountId });
-    if (dryRun) params.set('dry_run', 'true');
+    const params = new URLSearchParams({ account_id: accountId, review: 'true' });
+    if (dryRun) {
+      params.set('dry_run', 'true');
+    } else {
+      form.append('review_revision', reviewRevision);
+      form.append('exclude_rows', JSON.stringify(excluded));
+    }
     return apiFetch(`${endpoint}?${params}`, {
       method: 'POST',
       headers: { 'X-Reign-Profile': profile },
@@ -2134,25 +2201,36 @@ async function importStatement(input) {
       status.textContent = `Could not preview ${formatName}: ${preview.detail || 'Import failed'}`;
       return;
     }
-    const duplicates = isOfx && preview.skipped ? ` Already imported: ${preview.skipped}.` : '';
-    const previewRows = preview.preview || [];
-    if (previewRows.length === 0) {
+    if (typeof preview.review_revision !== 'string' || !/^[a-f0-9]{64}$/.test(preview.review_revision) ||
+        !Array.isArray(preview.preview) || !Number.isInteger(preview.review_count) || preview.review_count < 0) {
+      status.textContent = 'Could not verify the statement review. No transactions added.';
+      return;
+    }
+    const duplicates = preview.skipped ? ` Already imported: ${preview.skipped}.` : '';
+    if (preview.review_count === 0) {
       status.textContent = `No new transactions to import.${duplicates}`;
       return;
     }
-    const rows = previewRows.map(row =>
-      `${row.date} | ${row.description} | ${row.amount}${row.currency ? ` ${row.currency}` : ''} | ${row.category || 'Uncategorized'}`
-    ).join('\n');
-    const confirmed = confirm(`Import ${formatName} to account "${accountName}"?\n\nDetected ${preview.total} transactions (${preview.format} format).${duplicates}\n\nFirst 10 new rows:\n${rows}`);
+    let excluded = null;
+    if (preview.review_bulk_only === true) {
+      const totals = Object.entries(preview.review_totals || {}).map(([code, amount]) => `${code} ${amount}`).join(' · ');
+      const rows = preview.preview.map(row =>
+        `${row.date} | ${row.description} | ${row.currency} ${row.amount} | ${row.category || 'Uncategorized'}`
+      ).join('\n');
+      if (confirm(`Import ${formatName} to account "${accountName}"?\n\n${preview.review_count} new transactions.${duplicates}\nNet: ${totals}\n\nThis statement is too large for individual review. All new rows will be imported; split the file to exclude individual rows.\n\nFirst 10 new rows:\n${rows}`)) excluded = [];
+    } else {
+      status.textContent = `Review ${formatName} rows for "${accountName}" before importing.`;
+      excluded = await reviewStatementRows(document.getElementById('tx-import-review'), preview, formatName, accountName);
+    }
     if (!isCurrent()) return;
-    if (!confirmed) {
+    if (excluded === null) {
       status.textContent = 'Import canceled. No transactions added.';
       return;
     }
 
     status.textContent = `Importing to "${accountName}"…`;
     submitted = true;
-    const response = await submit(false);
+    const response = await submit(false, preview.review_revision, excluded);
     const result = await response.json();
     if (!isCurrent()) return;
     if (!response.ok) {
@@ -2160,7 +2238,8 @@ async function importStatement(input) {
       return;
     }
     const skipped = result.skipped ? ` (${result.skipped} already imported, skipped)` : '';
-    status.textContent = `${result.message} Destination: ${accountName}.${skipped}`;
+    const omitted = result.excluded ? ` (${result.excluded} excluded by review)` : '';
+    status.textContent = `${result.message} Destination: ${accountName}.${skipped}${omitted}`;
     try {
       await applyTxFilters();
     } catch {
