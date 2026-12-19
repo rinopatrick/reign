@@ -1120,13 +1120,41 @@ async function deleteGoal(id) {
 // ============== INVESTMENTS ==============
 const DIVIDEND_CURRENCIES = ['IDR', 'USD', 'AUD', 'EUR', 'SGD', 'JPY', 'GBP'];
 
+function summarizeHoldingsByCurrency(holdings) {
+  const summaries = new Map();
+  for (const holding of holdings) {
+    const { currency } = holding;
+    const value = Number(holding.value);
+    const pnl = Number(holding.pnl);
+    if (typeof currency !== 'string' || !/^[A-Z]{3}$/.test(currency) ||
+        holding.value == null || holding.pnl == null ||
+        !Number.isFinite(value) || !Number.isFinite(pnl)) return null;
+    const summary = summaries.get(currency) || { currency, value: 0, pnl: 0 };
+    summary.value += value;
+    summary.pnl += pnl;
+    if (!Number.isFinite(summary.value) || !Number.isFinite(summary.pnl)) return null;
+    summaries.set(currency, summary);
+  }
+  return [...summaries.values()].sort((a, b) => a.currency.localeCompare(b.currency));
+}
+
+function portfolioSummaryAmounts(summaries, field) {
+  if (!summaries) return 'Unavailable';
+  if (!summaries.length) return '—';
+  return summaries.map(summary => {
+    const amount = summary[field];
+    const sign = amount < 0 ? '−' : field === 'pnl' && amount > 0 ? '+' : '';
+    const color = field !== 'pnl' ? '' : amount < 0 ? 'text-rose-600' : 'text-emerald-600';
+    return `<span class="block ${color}">${sign}${formatMoney(amount, summary.currency)}</span>`;
+  }).join('');
+}
+
 async function renderInvest(container, isCurrent) {
   const profile = activeProfile;
   const profileVersion = profileChangeVersion;
   const [holdings, accounts, alerts, alloc] = await Promise.all([apiGet('/api/holdings', { cache: 'no-store' }), apiGet('/api/accounts'), apiGet('/api/holdings/alerts/list?unread_only=true').catch(() => []), apiGet('/api/holdings/allocation').catch(() => ({total: 0, slices: []}))]);
   if (!isCurrent() || profile !== activeProfile || profileVersion !== profileChangeVersion) return;
-  const total = holdings.reduce((a, h) => a + Number(h.value), 0);
-  const pnl = holdings.reduce((a, h) => a + Number(h.pnl), 0);
+  const currencySummaries = summarizeHoldingsByCurrency(holdings);
   syncAppBadge(alerts.length);
   container.innerHTML = `
     ${alerts.length ? `<div class="bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-xl p-4 mb-4 text-sm">
@@ -1139,13 +1167,13 @@ async function renderInvest(container, isCurrent) {
     <div class="grid grid-cols-1 md:grid-cols-4 gap-4 mb-4">
       <div class="bg-white dark:bg-gray-800 rounded-xl border dark:border-gray-700 p-4 shadow-sm">
         <p class="text-xs text-gray-500 uppercase">Portfolio Value</p>
-        <p class="text-2xl font-bold dark:text-gray-100 tabular-nums">${formatMoney(total)}</p>
-        <div class="mt-2 h-[180px]"><canvas id="allocChart"></canvas></div>
+        <p class="text-2xl font-bold dark:text-gray-100 tabular-nums">${portfolioSummaryAmounts(currencySummaries, 'value')}</p>
+        ${currencySummaries?.length === 1 ? '<div class="mt-2 h-[180px]"><canvas id="allocChart"></canvas></div>' : currencySummaries?.length > 1 ? '<p class="mt-2 text-xs text-gray-500 dark:text-gray-400">Allocation unavailable across currencies without conversion.</p>' : ''}
       </div>
       <div class="grid grid-cols-1 gap-4 md:col-span-3">
       <div class="bg-white dark:bg-gray-800 rounded-xl border dark:border-gray-700 p-4 shadow-sm">
         <p class="text-xs text-gray-500 uppercase">Unrealized P/L</p>
-        <p class="text-2xl font-bold ${pnl >= 0 ? 'text-emerald-600' : 'text-rose-600'}">${pnl >= 0 ? '+' : ''}${formatMoney(pnl)}</p>
+        <p class="text-2xl font-bold tabular-nums">${portfolioSummaryAmounts(currencySummaries, 'pnl')}</p>
       </div>
       <div class="bg-white dark:bg-gray-800 rounded-xl border dark:border-gray-700 p-4 shadow-sm">
         <p class="text-xs text-gray-500 uppercase">Holdings</p>
@@ -1201,7 +1229,7 @@ async function renderInvest(container, isCurrent) {
     </div>
   `;
   loadSparklines();
-  drawAllocChart(alloc);
+  if (currencySummaries?.length === 1) drawAllocChart(alloc, currencySummaries[0].currency);
 }
 
 function holdingIncomePanel(holding, profile, profileVersion) {
@@ -1576,7 +1604,7 @@ async function renderSankey() {
   }
 }
 
-function drawAllocChart(alloc) {
+function drawAllocChart(alloc, currency) {
   const el = document.getElementById('allocChart');
   if (!el || typeof Chart === 'undefined') return;
   const slices = (alloc && alloc.slices) || [];
@@ -1594,7 +1622,7 @@ function drawAllocChart(alloc) {
       maintainAspectRatio: false,
       plugins: {
         legend: { position: 'bottom', labels: { boxWidth: 12, color: document.documentElement.classList.contains('dark') ? '#9ca3af' : '#6b7280' } },
-        tooltip: { callbacks: { label: (c) => ` ${c.label}: ${formatMoney(c.parsed)} (${(slices[c.dataIndex].weight * 100).toFixed(1)}%)` } },
+        tooltip: { callbacks: { label: (c) => ` ${c.label}: ${formatMoney(c.parsed, currency)} (${(slices[c.dataIndex].weight * 100).toFixed(1)}%)` } },
       },
     },
   }));
