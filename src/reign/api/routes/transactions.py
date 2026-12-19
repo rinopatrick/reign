@@ -4,9 +4,12 @@ import csv
 import hashlib
 import io
 import json
+from dataclasses import dataclass
 from datetime import date as date_cls
+from decimal import Decimal
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -32,7 +35,7 @@ from reign.api.schemas import (
     TransferCreate,
 )
 from reign.config import settings
-from reign.domain.models import Transaction, TransactionSplit
+from reign.domain.models import Account, Transaction, TransactionSplit
 from reign.exceptions import CSVParseError, NotFoundError
 from reign.services.categorizer import categorize_transactions
 from reign.services.csv_parser import parse_csv
@@ -275,13 +278,79 @@ async def bulk_update(data: BulkUpdate, session: AsyncSession = Depends(profile_
     return {"message": f"Updated {len(data.ids)} transactions"}
 
 
-@router.post("/import", response_model=CSVImportResponse)
-async def import_csv(
-    account_id: int,
-    file: UploadFile = File(...),
-    session: AsyncSession = Depends(profile_session),
+_SELECTIVE_REVIEW_LIMIT = 200
+_CENT = Decimal("0.01")
+# Keep cent-level round-tripping well within the SQLite numeric driver range.
+_MAX_STATEMENT_AMOUNT = Decimal("9999999999999.99")
+
+
+@dataclass(frozen=True, slots=True)
+class _ImportReview:
+    revision: str | None
+    excluded_rows: frozenset[int]
+
+
+def _review_options(
     *,
     dry_run: bool = False,
+    review: bool = False,
+    review_revision: Annotated[str | None, Form(max_length=64)] = None,
+    exclude_rows: Annotated[str | None, Form(max_length=1024)] = None,
+) -> _ImportReview | None:
+    if not review:
+        if review_revision is not None or exclude_rows is not None:
+            raise HTTPException(status_code=422, detail="Select statement review mode.")
+        return None
+    if dry_run and (review_revision is not None or exclude_rows is not None):
+        raise HTTPException(status_code=422, detail="Preview does not accept a selection.")
+    if not dry_run and not review_revision:
+        raise HTTPException(status_code=409, detail="Preview this statement before importing.")
+    try:
+        rows = json.loads(exclude_rows) if exclude_rows is not None else []
+        if (
+            not isinstance(rows, list)
+            or len(rows) > _SELECTIVE_REVIEW_LIMIT
+            or any(type(i) is not int or i < 0 for i in rows)
+            or len(set(rows)) != len(rows)
+        ):
+            raise ValueError
+    except (ValueError, RecursionError) as exc:
+        raise HTTPException(status_code=422, detail="Invalid rows to exclude.") from exc
+    return _ImportReview(review_revision, frozenset(rows))
+
+
+@dataclass(frozen=True, slots=True)
+class _StatementImport:
+    account_id: int
+    profile: str
+    dry_run: bool
+    review: _ImportReview | None
+
+
+def _statement_import_options(
+    request: Request,
+    account_id: int,
+    *,
+    dry_run: bool = False,
+    review: _ImportReview | None = Depends(_review_options),
+) -> _StatementImport:
+    profile = validate_slug(request.headers.get("X-Reign-Profile") or "default")
+    return _StatementImport(account_id, profile, dry_run, review)
+
+
+@dataclass(slots=True)
+class _ReviewRows:
+    fmt: str
+    fresh: list[Transaction]
+    total: int
+    skipped: int
+
+
+@router.post("/import", response_model=CSVImportResponse)
+async def import_csv(
+    file: UploadFile = File(...),
+    session: AsyncSession = Depends(profile_session),
+    options: _StatementImport = Depends(_statement_import_options),
 ):
     """Upload a bank CSV and auto-import transactions."""
     if not file.filename or not file.filename.lower().endswith(".csv"):
@@ -289,7 +358,7 @@ async def import_csv(
     if file.size is not None and file.size > settings.max_csv_bytes:
         raise HTTPException(status_code=413, detail="CSV too large (max 5MB)")
     try:
-        await AccountRepository(session).get(account_id)
+        await AccountRepository(session).get(options.account_id)
     except NotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
     content = await read_limited_upload(file, settings.max_csv_bytes, "CSV")
@@ -298,7 +367,7 @@ async def import_csv(
     except CSVParseError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
 
-    return await _finish_statement_import(session, account_id, fmt, parsed, dry_run=dry_run)
+    return await _finish_statement_import(session, fmt, parsed, options, content)
 
 
 def _statement_fingerprint(account_id: int, date_val, description: str, amount) -> str:
@@ -335,11 +404,9 @@ def _build_transactions(parsed: list[dict], account_id: int) -> list[Transaction
 
 @router.post("/import-ofx", response_model=CSVImportResponse)
 async def import_ofx(
-    account_id: int,
     file: UploadFile = File(...),
     session: AsyncSession = Depends(profile_session),
-    *,
-    dry_run: bool = False,
+    options: _StatementImport = Depends(_statement_import_options),
 ):
     """Upload an OFX/QFX bank file and auto-import transactions."""
     if not file.filename or not file.filename.lower().endswith((".ofx", ".qfx")):
@@ -347,7 +414,7 @@ async def import_ofx(
     if file.size is not None and file.size > settings.max_csv_bytes:
         raise HTTPException(status_code=413, detail="OFX too large (max 5MB)")
     try:
-        await AccountRepository(session).get(account_id)
+        await AccountRepository(session).get(options.account_id)
     except NotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
     content = await read_limited_upload(file, settings.max_csv_bytes, "OFX")
@@ -355,16 +422,21 @@ async def import_ofx(
         fmt, parsed = parse_ofx(bytes(content))
     except CSVParseError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
-    return await _finish_statement_import(session, account_id, fmt, parsed, dry_run=dry_run)
+    return await _finish_statement_import(session, fmt, parsed, options, content)
 
 
 async def _finish_statement_import(
-    session: AsyncSession, account_id: int, fmt: str, parsed: list[dict], *, dry_run: bool
+    session: AsyncSession,
+    fmt: str,
+    parsed: list[dict],
+    options: _StatementImport,
+    content: bytes,
 ) -> CSVImportResponse:
     """Preview or commit a bank statement while preserving format-specific identity rules."""
+    account_id = options.account_id
     transactions = _build_transactions(parsed, account_id)
     repo = TransactionRepository(session)
-    if not dry_run:
+    if not options.dry_run:
         # Serialize the lookup and insert so concurrent uploads cannot both add a seen key.
         await session.execute(text("BEGIN IMMEDIATE"))
     seen = await repo.existing_external_ids(
@@ -381,8 +453,12 @@ async def _finish_statement_import(
                 seen.add(transaction.external_id)
         fresh.append(transaction)
     skipped = len(transactions) - len(fresh)
+    if options.review is not None:
+        return await _finish_reviewed_import(
+            session, repo, _ReviewRows(fmt, fresh, len(transactions), skipped), options, content
+        )
 
-    if dry_run:
+    if options.dry_run:
         await categorize_transactions(session, fresh)
         cats = {c.id: c.name for c in await CategoryRepository(session).list()}
         return CSVImportResponse(
@@ -409,6 +485,93 @@ async def _finish_statement_import(
         imported=len(fresh),
         skipped=skipped,
         message=f"Imported {len(fresh)} transactions from {fmt} format.",
+    )
+
+
+def _review_amount(amount: Decimal) -> Decimal:
+    # The ledger stores Numeric(18, 2). Selective review never shows a different
+    # amount than the value that can be stored.
+    if not amount.is_finite() or abs(amount) > _MAX_STATEMENT_AMOUNT:
+        raise HTTPException(status_code=422, detail="Statement amount is out of range.")
+    stored = amount.quantize(_CENT)
+    if stored != amount:
+        raise HTTPException(status_code=422, detail="A statement amount has sub-cent precision.")
+    return stored
+
+
+async def _finish_reviewed_import(
+    session: AsyncSession,
+    repo: TransactionRepository,
+    statement: _ReviewRows,
+    options: _StatementImport,
+    content: bytes,
+) -> CSVImportResponse:
+    review = options.review
+    assert review is not None
+    fresh = statement.fresh
+    # Re-read the account while holding the commit lock; it may have changed
+    # since this statement was reviewed. No rows are staged before validation.
+    account = await session.get(Account, options.account_id, populate_existing=True)
+    if account is None:
+        raise HTTPException(status_code=404, detail="Import destination no longer exists.")
+    await categorize_transactions(session, fresh)
+    categories = {c.id: c.name for c in await CategoryRepository(session).list()}
+    currency_totals: dict[str, Decimal] = {}
+    rows = []
+    for index, tx in enumerate(fresh):
+        amount = _review_amount(tx.amount)
+        currency_totals[tx.currency] = currency_totals.get(tx.currency, Decimal(0)) + amount
+        rows.append(
+            {
+                "row_index": index,
+                "date": str(tx.date),
+                "description": tx.description,
+                "currency": tx.currency,
+                "amount": format(amount, "f"),
+                "category": categories.get(tx.category_id),
+            }
+        )
+    # This revision detects stale review state. It does not authenticate the user
+    # or grant access to another profile or account.
+    snapshot = [
+        "statement-review-v1",
+        options.profile,
+        account.id,
+        account.name,
+        account.currency,
+        str(account.created_at),
+        statement.fmt,
+        hashlib.sha256(content).hexdigest(),
+        [(row, tx.external_id, tx.category_id) for row, tx in zip(rows, fresh, strict=True)],
+    ]
+    revision = hashlib.sha256(json.dumps(snapshot, separators=(",", ":")).encode()).hexdigest()
+    bulk_only = len(rows) > _SELECTIVE_REVIEW_LIMIT
+    if options.dry_run:
+        return CSVImportResponse(
+            imported=0,
+            skipped=statement.skipped,
+            message=f"Ready to review {len(rows)} transactions.",
+            preview=rows[:10] if bulk_only else rows,
+            format=statement.fmt,
+            total=statement.total,
+            review_revision=revision,
+            review_count=len(rows),
+            review_bulk_only=bulk_only,
+            review_totals={code: format(amount, "f") for code, amount in currency_totals.items()},
+        )
+    if revision != review.revision:
+        raise HTTPException(status_code=409, detail="Statement review changed. Preview it again.")
+    if (bulk_only and review.excluded_rows) or any(i >= len(rows) for i in review.excluded_rows):
+        raise HTTPException(status_code=422, detail="Selected rows do not match this review.")
+    selected = [tx for i, tx in enumerate(fresh) if i not in review.excluded_rows]
+    if not selected:
+        raise HTTPException(status_code=422, detail="Select at least one transaction to import.")
+    await repo.create_many(selected)
+    return CSVImportResponse(
+        imported=len(selected),
+        skipped=statement.skipped,
+        excluded=len(review.excluded_rows),
+        message=f"Imported {len(selected)} transactions from {statement.fmt} format.",
     )
 
 
